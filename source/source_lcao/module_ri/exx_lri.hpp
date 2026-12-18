@@ -9,6 +9,7 @@
 #include "lri_cv_tools.h"
 #include "exx_lri.h"
 #include "exx_progress.h"
+#include "real_exchange.h"
 #include "hybrid_image_domain.h"
 #include "source_base/parallel_reduce.h"
 #include "source_base/sph_bessel_recursive.h"
@@ -1252,6 +1253,15 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
         const std::string suffix = ((PARAM.inp.cal_force || PARAM.inp.cal_stress) ? std::to_string(is) : "");
 
         this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, suffix);
+#if defined(__GPU_RI) && defined(__DDLA_RI) && defined(RI_REAL_BLOCK_REDUCTION)
+        if (!p_symrot && !this->info.unfold_hybrid_images
+            && exx_real::deliver(this->exx_lri,suffix,judge[is],this->Hexxs[is]))
+        {
+            this->Eexx += std::real(this->exx_lri.energy);
+            post_process_Hexx(this->Hexxs[is]);
+            continue;
+        }
+#endif
         this->exx_lri.cal_Hs({ "","",suffix });
 
         if (this->info.unfold_hybrid_images)

@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1350 @@
+@@ -0,0 +1,1366 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -486,10 +486,19 @@
 +                            r[d] = static_cast<int>(code%period[d]) - period[d]/2;
 +                            code /= period[d];
 +                        }
-+                        Mat& dst = result[i][{static_cast<TA>(j), r}];
-+                        if (dst.empty()) dst = Mat({sizes[i],sizes[j]});
++                        // Most panel blocks are first contributions in sorted key order.
++                        auto& row = result[i];
++                        const Key key{static_cast<TA>(j),r};
++                        auto it = row.emplace_hint(row.end(), key, Mat{});
++                        Mat& dst = it->second;
 +                        const T* src = buffer.data()+sizes[i]*(offsets[j]*cells+cell*sizes[j]);
-+                        for (std::size_t n = 0; n < sizes[i]*sizes[j]; ++n) dst.ptr()[n] += src[n];
++                        if (dst.empty())
++                        {
++                            dst = Mat({sizes[i],sizes[j]});
++                            std::copy_n(src,sizes[i]*sizes[j],dst.ptr());
++                        }
++                        else
++                            for (std::size_t n = 0; n < sizes[i]*sizes[j]; ++n) dst.ptr()[n] += src[n];
 +                    }
 +            }
 +        }
@@ -1346,9 +1355,11 @@
 +template<class TA, class TC, class Real>
 +bool try_real_exx(const TC& period, const Data_Pack_Wrapper<TA,TC,std::complex<Real>>& wrapper,
 +                   typename SparseExx<TA,TC,std::complex<Real>>::Blocks& result,
-+                   std::complex<Real> factor, GPU_Backend::Queue queue, MPI_Comm comm)
++                   std::complex<Real> factor, GPU_Backend::Queue queue, MPI_Comm comm,
++                   typename SparseExx<TA,TC,Real>::Blocks* real_result = nullptr)
 +{
 +    using Complex = std::complex<Real>;
++    if (real_result && factor != Complex(1)) return false;
 +    using Engine = SparseExx<TA,TC,Real>;
 +    using Blocks = typename Engine::Blocks;
 +    using Block = Label::ab;
@@ -1409,6 +1420,11 @@
 +        [&](const Buffer& data) {
 +            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
 +        });
++    if (real_result)
++    {
++        *real_result = std::move(h);
++        return true;
++    }
 +    for (const auto& row : h)
 +        for (const auto& item : row.second)
 +        {
@@ -2357,7 +2373,7 @@
  	else if(this->cal_mode == LRI_Cal_Mode::CPU_fine_grained_lock)
 --- a/include/RI/comm/Real_Block_Reduce.h
 +++ b/include/RI/comm/Real_Block_Reduce.h
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,265 @@
 +#ifndef RI_REAL_BLOCK_REDUCE_H
 +#define RI_REAL_BLOCK_REDUCE_H
 +#define RI_REAL_BLOCK_REDUCTION
@@ -2396,9 +2412,12 @@
 +using Row = std::map<Key,Matrix>;
 +using Map = std::map<int,Row>;
 +
++using RealMap = std::map<int,std::map<Key,Tensor<double>>>;
++
++template<class T>
 +struct Block
 +{
-+    const Matrix* input = nullptr;
++    const Tensor<T>* input = nullptr;
 +    Scalar* output = nullptr;
 +    std::size_t offset = 0;
 +};
@@ -2409,17 +2428,19 @@
 +}
 +
 +// A zero descriptor is an absent key, distinct from a block of zeroes.
-+inline unsigned descriptor(const Matrix& m)
++template<class T>
++inline unsigned descriptor(const Tensor<T>& m)
 +{
 +    if (!m.data || m.shape.size() != 2 || m.shape[0] > 65535 || m.shape[1] > 65535 ||
 +        m.shape[0]*m.shape[1] != m.data->size()) return 0;
 +    return static_cast<unsigned>((m.shape[0] << 16) | m.shape[1]);
 +}
 +
-+inline bool real(const Matrix& m)
++template<class T>
++inline bool real(const Tensor<T>& m)
 +{
 +    for (std::size_t k = 0; k < m.data->size(); ++k)
-+        if (m.ptr()[k].imag() != 0 || !std::isfinite(m.ptr()[k].real())) return false;
++        if (std::imag(m.ptr()[k]) != 0 || !std::isfinite(std::real(m.ptr()[k]))) return false;
 +    return true;
 +}
 +
@@ -2450,7 +2471,8 @@
 +
 +// MPI runs on the calling thread, outside the OpenMP regions. Each
 +// batch ends at a block boundary. All ranks use identical offsets.
-+inline void sum(MPI_Comm comm, const std::vector<unsigned>& shapes, std::vector<Block>& blocks,
++template<class T>
++inline void sum(MPI_Comm comm, const std::vector<unsigned>& shapes, std::vector<Block<T>>& blocks,
 +                std::size_t capacity)
 +{
 +    std::vector<double> buffer(capacity);
@@ -2475,8 +2497,8 @@
 +                    std::fill_n(dst,n,0.0);
 +                else
 +                {
-+                    const Scalar* src = blocks[i].input->ptr();
-+                    for (std::size_t j = 0; j < n; ++j) dst[j] = src[j].real();
++                    const T* src = blocks[i].input->ptr();
++                    for (std::size_t j = 0; j < n; ++j) dst[j] = std::real(src[j]);
 +                }
 +            }
 +            MPI_Wrapper::allreduce_in_place(buffer.data(),int(used),MPI_SUM,comm);
@@ -2500,8 +2522,8 @@
 +    return false;
 +}
 +
-+template<class Select>
-+bool reduce(MPI_Comm comm, const Map& local, Map& result, std::size_t nat,
++template<class T, class Select>
++bool reduce_blocks(MPI_Comm comm, const std::map<int,std::map<Key,Tensor<T>>>& local, Map& result, std::size_t nat,
 +            const Cell& period, const Select& keep)
 +{
 +    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
@@ -2524,7 +2546,7 @@
 +    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
 +    if (!valid) return false;
 +
-+    std::vector<Block> blocks(columns*atoms);
++    std::vector<Block<T>> blocks(columns*atoms);
 +    std::vector<unsigned> shapes(blocks.size(),0);
 +    #pragma omp parallel for schedule(dynamic) reduction(&:valid)
 +    for (int a = 0; a < atoms; ++a)
@@ -2588,10 +2610,24 @@
 +    return true;
 +}
 +
++template<class Select>
++bool reduce(MPI_Comm comm, const Map& local, Map& result, std::size_t atoms,
++            const Cell& period, const Select& keep)
++{
++    return reduce_blocks(comm,local,result,atoms,period,keep);
++}
++
++template<class Select>
++bool reduce(MPI_Comm comm, const RealMap& local, Map& result, std::size_t atoms,
++            const Cell& period, const Select& keep)
++{
++    return reduce_blocks(comm,local,result,atoms,period,keep);
++}
++
 +// Selection affects only unpacking. All ranks contribute every local key,
 +// including keys absent on the receiver and keys that sum to zero.
-+template<class Blocks>
-+bool distribute(MPI_Comm comm, const Blocks& local, Blocks& output, std::size_t atoms,
++template<class Input, class Blocks>
++bool distribute(MPI_Comm comm, const Input& local, Blocks& output, std::size_t atoms,
 +                const Cell& period, const std::tuple<std::set<int>,std::set<int>>& required)
 +{
 +    Communicate_Map_Period::Judge_Map2_First<int> judge;

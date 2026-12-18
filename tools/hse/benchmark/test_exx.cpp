@@ -7,6 +7,7 @@
 #include "source_lcao/module_ri/lri_cv_tools.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
+#include "source_lcao/module_ri/real_exchange.h"
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -209,8 +210,9 @@ void check_screening()
     }
 }
 
-void require_same_blocks(const Map& expected, const Map& actual)
+double require_same_blocks(const Map& expected, const Map& actual, double tolerance = 0)
 {
+    double max_error = 0;
     if (expected.size() != actual.size()) throw std::runtime_error("Row count changed");
     for (const auto& row : expected)
     {
@@ -219,11 +221,16 @@ void require_same_blocks(const Map& expected, const Map& actual)
         for (const auto& item : row.second)
         {
             const Tensor& t = found.at(item.first);
-            if (!RI::same_shape(item.second,t) ||
-                !std::equal(t.ptr(),t.ptr()+t.data->size(),item.second.ptr()))
-                throw std::runtime_error("Block value changed");
+            if (!RI::same_shape(item.second,t)) throw std::runtime_error("Block shape changed");
+            for (std::size_t n = 0; n < t.data->size(); ++n)
+            {
+                const double delta = std::abs(item.second.ptr()[n]-t.ptr()[n]);
+                if (!(delta <= tolerance)) throw std::runtime_error("Block value changed");
+                max_error = std::max(max_error,delta);
+            }
         }
     }
+    return max_error;
 }
 
 // 这里使用完整的、已归约的 D。边界等于阈值时必须舍弃，完整 D 不能被改写。
@@ -323,7 +330,17 @@ void check_hamiltonian(int rank)
         const Map reference = RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,local,rows,cols);
         const bool used = RI::RealBlock::distribute(MPI_COMM_WORLD,local,output,2,period,std::make_tuple(rows,cols));
         if (used != fast) throw std::runtime_error("Unexpected H distribution path");
-        if (used) require_same_blocks(reference,output);
+        if (used)
+        {
+            require_same_blocks(reference,output);
+            RI::RealBlock::RealMap real;
+            if (!RI::GPU_Data::unpack_real(local,real))
+                throw std::runtime_error("Cannot unpack real H");
+            Map reduced;
+            if (!RI::RealBlock::distribute(MPI_COMM_WORLD,real,reduced,2,period,std::make_tuple(rows,cols)))
+                throw std::runtime_error("Real H reduction rejected");
+            require_same_blocks(reference,reduced);
+        }
     };
     verify(all,all,true);
     if (output.at(0).at(common).ptr()[0] != Scalar(0)) throw std::runtime_error("Nonzero cancelled H");
@@ -795,6 +812,7 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
     if (pair == PairCase::symmetric)
     {
         double spin_error = 0;
+        double direct_error = 0;
         const auto verify = [&](const Values& actual, Sample sample) {
             const Values& expected = reference[sample];
             if (actual.size() != expected.size()) throw std::runtime_error("Spin block count mismatch");
@@ -815,6 +833,40 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
             const bool real = sample != complex_down;
             const Values result = channel(RI::LRI_Cal_Mode::GPU,true,suffix,real,real);
             verify(result,sample);
+            if (ranks == 2)
+            {
+                const std::set<int> all{0,1};
+                const auto gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                    exx.mpi_comm,exx.Hs,all,all);
+                const Scalar energy = exx.energy;
+                if (real)
+                {
+                    const auto& full = exx.post_2D.saves.at("Ds_"+suffix);
+                    RI::RealBlock::RealMap local;
+                    if (!RI::GPU_Data::unpack_real(exx.Hs,local))
+                        throw std::runtime_error("Nonreal local H");
+                    const auto dots = exx.post_2D.cal_zip_dotc(full,exx.Hs);
+                    Scalar expected = 0;
+                    for (const auto& row : dots)
+                        for (const auto& item : row.second) expected += item.second;
+                    Map reduced;
+                    if (!RI::RealBlock::distribute(exx.mpi_comm,local,reduced,2,exx.period,std::make_tuple(all,all)))
+                        throw std::runtime_error("Direct H reduction rejected");
+                    require_same_blocks(gathered,reduced);
+                    if (!(std::abs(expected-exx_real::local_energy(full,local)) <= 1e-11))
+                        throw std::runtime_error("Local EXX mismatch");
+                }
+                Map output;
+                const bool direct = exx_real::deliver(exx,suffix,std::make_tuple(all,all),output);
+                if (direct != real) throw std::runtime_error("Wrong spin delivery path");
+                if (direct)
+                {
+                    // 使用相同 H 的归约须逐元素相等。独立重算时 GPU 原子累加次序可能变化。
+                    direct_error = std::max(direct_error,require_same_blocks(gathered,output,1e-11));
+                    if (!(std::abs(energy-exx.energy) <= 1e-11))
+                        throw std::runtime_error("Reduced EXX mismatch");
+                }
+            }
             return result;
         };
         install("0",up);
@@ -870,7 +922,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         run("1",down);
         verify(channel(RI::LRI_Cal_Mode::CPU,false,"1",false,true),down);
         verify(channel(RI::LRI_Cal_Mode::CPU,false,"0",false,true),up);
-        std::cout << "spin2 rank=" << rank << " max_error=" << spin_error << std::endl;
+        std::cout << "spin2 rank=" << rank << " max_error=" << spin_error
+                  << " direct_H_error=" << direct_error << std::endl;
     }
     const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
     double error = 0;
