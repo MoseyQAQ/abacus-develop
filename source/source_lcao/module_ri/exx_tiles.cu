@@ -42,6 +42,37 @@ __global__ void copy_blocks(
 }
 } // namespace
 
+std::size_t available_memory()
+{
+    std::size_t available = 0;
+    std::size_t total = 0;
+    const cudaError_t status = cudaMemGetInfo(&available, &total);
+    if (status != cudaSuccess)
+    {
+        throw std::runtime_error(cudaGetErrorString(status));
+    }
+    return available;
+}
+
+void trim_pool()
+{
+#if CUDART_VERSION >= 11020
+    int device = 0;
+    cudaMemPool_t active = nullptr;
+    cudaMemPool_t standard = nullptr;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetMemPool(&active, device) == cudaSuccess &&
+        cudaDeviceGetDefaultMemPool(&standard, device) == cudaSuccess && active == standard)
+    {
+        const cudaError_t status = cudaMemPoolTrimTo(active, 0);
+        if (status != cudaSuccess)
+        {
+            throw std::runtime_error(cudaGetErrorString(status));
+        }
+    }
+#endif
+}
+
 void transfer(
     void *stream,
     Copy mode,

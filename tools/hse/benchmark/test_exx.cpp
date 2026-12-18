@@ -1,5 +1,7 @@
-// 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
+// 用 LibRI 的原始单进程 CPU 实现验证一张或两张卡上的非对称周期张量。
 // 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
+// 小矩阵也强制逐行上传，覆盖显存分批路径。
+#define RI_TEST_EXX_STREAM
 #include "source_lcao/module_ri/exx_tiles.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
@@ -7,6 +9,7 @@
 #include <cmath>
 #include <complex>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -16,12 +19,259 @@ using Tensor = RI::Tensor<Scalar>;
 using Exchange = RI::Exx<int, int, 3, Scalar>;
 using Map = std::map<int, std::map<Exchange::TAC, Tensor>>;
 
+void check_screening()
+{
+    Tensor block({2,2});
+    block.ptr()[2] = Scalar(3,4);
+    const RI::MaxBlockFilter<Scalar> filter;
+    for (const double threshold : {-1.0, 0.0, std::nextafter(5.0,0.0), 5.0, 10.0})
+    {
+        for (const double weight : {-2.0, 0.0, 1.0, 3.0})
+        {
+            const Tensor weighted = block * Scalar(weight);
+            const bool reference = weighted.norm(std::numeric_limits<double>::max()) > threshold;
+            if (filter(weighted,threshold) != reference || filter.weighted(block,weight,threshold) != reference)
+            {
+                throw std::runtime_error("Weighted EXX screening mismatch");
+            }
+        }
+    }
+}
+
+void require_same_blocks(const Map& expected, const Map& actual)
+{
+    if (expected.size() != actual.size()) throw std::runtime_error("Row count changed");
+    for (const auto& row : expected)
+    {
+        const auto& found = actual.at(row.first);
+        if (found.size() != row.second.size()) throw std::runtime_error("Key count changed");
+        for (const auto& item : row.second)
+        {
+            const Tensor& t = found.at(item.first);
+            if (!RI::same_shape(item.second,t) ||
+                !std::equal(t.ptr(),t.ptr()+t.data->size(),item.second.ptr()))
+                throw std::runtime_error("Block value changed");
+        }
+    }
+}
+
+void check_density(Exchange& exx, int rank, const Map& density, bool real_density)
+{
+    // 两进程持有相同的键，轨道互补。再用同一块的两个非零值检查求和。
+    Map local;
+    for (const auto& row : density)
+        for (const auto& item : row.second)
+        {
+            Tensor t(item.second.shape);
+            for (std::size_t i = rank; i < t.data->size(); i += 2) t.ptr()[i] = item.second.ptr()[i];
+            local[row.first][item.first] = std::move(t);
+        }
+    const std::vector<RI::Label::ab> labels{RI::Label::ab::a1b1, RI::Label::ab::a1b2,
+                                             RI::Label::ab::a2b1, RI::Label::ab::a2b2};
+    const auto verify = [&]() {
+        const auto reference = exx.lri.parallel->comm_tensors_map2(labels,RI::RI_Tools::cal_period(local,exx.period));
+        Map screened;
+        for (const auto& row : reference)
+            for (const auto& item : row.second)
+                if (item.second.norm(std::numeric_limits<double>::max()) > 0.01)
+                    screened[row.first][item.first] = item.second;
+        exx.set_Ds(local,0.01);
+        require_same_blocks(reference,exx.post_2D.saves.at("Ds_"));
+        require_same_blocks(screened,exx.lri.data_pool.at("Ds_").Ds_ab);
+    };
+    verify();
+    if (!real_density) return;
+    auto& first = local.begin()->second.begin()->second;
+    const Tensor saved = first.copy();
+    const auto address = [&]() { return exx.post_2D.saves.at("Ds_").begin()->second.begin()->second.ptr(); };
+    const Scalar* storage = address();
+    first.ptr()[0] = 0.006;
+    verify();
+    if (storage != address()) throw std::runtime_error("Density storage was rebuilt");
+    const auto all = [](int, const Exchange::TAC&) { return true; };
+    Map output;
+    if (rank == 1) first.ptr()[0] += Scalar(0,0.01);
+    if (RI::RealBlock::reduce(exx.mpi_comm,local,output,2,exx.period,all))
+        throw std::runtime_error("One complex rank must disable real reduction");
+    verify();
+    first = saved;
+    const Exchange::TC wrong_period{3,rank+1,1};
+    if (RI::RealBlock::reduce(exx.mpi_comm,local,output,2,wrong_period,all))
+        throw std::runtime_error("Different layouts accepted");
+    verify();
+    require_same_blocks(density,exx.post_2D.saves.at("Ds_"));
+}
+
+void check_hamiltonian(int rank)
+{
+    // 同键贡献恰好抵消、仅对端有值、要求的键缺失，以及输出布局改变。
+    Map local;
+    Map output;
+    const Exchange::TAC common{1,{0,0,0}};
+    local[0][common] = Tensor({2,3});
+    local[0][common].ptr()[0] = rank == 0 ? -0.5 : 0.5;
+    Tensor& unique = local[rank][{0,{rank,0,0}}];
+    unique = Tensor({std::size_t(rank+2),2});
+    unique.ptr()[1] = rank + 1;
+    const std::set<int> all{0,1};
+    const Exchange::TC period{3,1,1};
+    const auto verify = [&](const std::set<int>& rows, const std::set<int>& cols, bool fast) {
+        const Map reference = RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,local,rows,cols);
+        const bool used = RI::RealBlock::distribute(MPI_COMM_WORLD,local,output,2,period,std::make_tuple(rows,cols));
+        if (used != fast) throw std::runtime_error("Unexpected H distribution path");
+        if (used) require_same_blocks(reference,output);
+    };
+    verify(all,all,true);
+    if (output.at(0).at(common).ptr()[0] != Scalar(0)) throw std::runtime_error("Nonzero cancelled H");
+    verify({1-rank},all,true);
+    verify(all,{rank},true);
+    local.erase(rank);
+    verify(all,all,true);
+    if (rank == 0)
+    {
+        local[0][common] = Tensor({2,3});
+        local[0][common].ptr()[1] = Scalar(0,1);
+    }
+    verify(all,all,false);
+}
+
+void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
+{
+    const auto verify = [&](const Map& local, bool fast) {
+        exx.set_Cs(local,0.0);
+        const auto& old_pack = exx.lri.data_pool.at("Cs_");
+        const Map reference = old_pack.Ds_ab;
+        const auto index = old_pack.index_Ds_ab;
+        const bool used = RI::GeometryRows::install(exx,local,0.0,RI::GeometryRows::Kind::C);
+        if (used != fast) throw std::runtime_error("Wrong C exchange path");
+        const auto& pack = exx.lri.data_pool.at("Cs_");
+        require_same_blocks(reference,pack.Ds_ab);
+        if (pack.index_Ds_ab != index || !exx.flag_finish.Cs)
+            throw std::runtime_error("C index changed");
+    };
+    Map local{{rank,c.at(rank)}};
+    if (real)
+    {
+        Map one_side;
+        one_side[rank];
+        if (!rank) one_side = local;
+        verify(one_side,true);
+        Map conflict = local;
+        if (rank == 1) conflict[0] = c.at(0);
+        verify(conflict,false);
+        const Exchange::TAC folded{0,{3,0,0}};
+        Map images;
+        Tensor t({4,2,2});
+        t.ptr()[13] = 0.25;
+        if (!rank) images[0][folded] = t;
+        verify(images,true);
+        if (!rank) images[0][{0,{0,0,0}}] = t;
+        verify(images,false);
+        if (!rank) t.ptr()[13] = Scalar(0,0.5);
+        if (!rank) images[0].erase({0,{0,0,0}});
+        verify(images,false);
+        if (!rank) images[0][folded] = Tensor({4,2});
+        if (RI::GeometryRows::install(exx,images,0,RI::GeometryRows::Kind::C))
+            throw std::runtime_error("Invalid C dimensions accepted");
+        auto& layout = exx.lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
+        const auto backup = layout.a2;
+        if (!rank) layout.a2.clear();
+        if (RI::GeometryRows::install(exx,local,0,RI::GeometryRows::Kind::C))
+            throw std::runtime_error("Incomplete C receive set accepted");
+        layout.a2 = backup;
+    }
+    verify(local,real);
+}
+
+// 对称的 V、D 和不对称的 C。先合并两个中心的贡献再比较 R 与 -R。
+void check_crossed(const Map& input, int rank)
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    const Exchange::TC period{3,1,1};
+    Blocks c;
+    if (!RI::GPU_Data::unpack_real(input,c)) throw std::runtime_error("Expected real C");
+    const auto ct = RI::LRI_Cal_Aux::cal_Ds_transpose(c);
+    const auto symmetric = [](const std::array<int,2>& size) {
+        Blocks data;
+        for (int a = 0; a < 2; ++a)
+            for (int b = 0; b < 2; ++b)
+                for (int r = -1; r <= 1; ++r)
+                {
+                    RI::Tensor<double> t({std::size_t(size[a]),std::size_t(size[b])});
+                    for (int i = 0; i < size[a]; ++i)
+                        for (int j = 0; j < size[b]; ++j)
+                            t(i,j) = std::cos(0.7*(7*(a-b)+i-j+2*r));
+                    data[a][{b,{r,0,0}}] = std::move(t);
+                }
+        return data;
+    };
+    auto v = symmetric({4,2});
+    const auto d = symmetric({2,3});
+    v.erase(1-rank);
+    const std::set<int> all{0,1};
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    for (bool perturb : {false,true})
+    {
+        if (perturb && !rank) v.at(0).at({1,{0,0,0}}).ptr()[0] += 0.05;
+        RI::GPU_Data::TensorBuffer<double> data(queue);
+        data.append(ct);
+        data.append(c);
+        data.append(v);
+        data.append(d);
+        data.upload();
+        const auto crossed = [&](bool first) {
+            Blocks h;
+            Engine{period,queue,data,ct,c,v,d,h,1.0}.crossed(first);
+            return RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,h,all,all);
+        };
+        const auto x = crossed(true);
+        const auto y = crossed(false);
+        double error = 0;
+        double scale = 0;
+        int missing = 0;
+        for (const auto& row : y)
+            for (const auto& block : row.second)
+            {
+                const auto& a = RI::Global_Func::find(x,block.first.first,Exchange::TAC{row.first,{-block.first.second[0],0,0}});
+                if (a.empty())
+                {
+                    ++missing;
+                    error = std::max(error,block.second.norm(std::numeric_limits<double>::max()));
+                }
+            }
+        for (const auto& row : x)
+            for (const auto& block : row.second)
+            {
+                const auto& a = block.second;
+                const auto& b = RI::Global_Func::find(y,block.first.first,Exchange::TAC{row.first,{-block.first.second[0],0,0}});
+                if (b.empty())
+                {
+                    ++missing;
+                    error = std::max(error,a.norm(std::numeric_limits<double>::max()));
+                    continue;
+                }
+                for (std::size_t i = 0; i < a.shape[0]; ++i)
+                    for (std::size_t j = 0; j < a.shape[1]; ++j)
+                    {
+                        error = std::max(error,std::abs(a(i,j)-b(j,i)));
+                        scale = std::max(scale,std::abs(a(i,j)));
+                    }
+            }
+        if (!rank) std::cout << "cross perturbed=" << perturb << " max_abs=" << error
+                             << " missing=" << missing << " scale=" << scale << std::endl;
+    }
+}
+
 void check(bool real_geometry, bool real_density)
 {
     Exchange exx;
     const std::map<int, Exchange::Tatom_pos> atoms{{0,{0,0,0}}, {1,{0.2,0.4,0.3}}};
     const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
-    exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    exx.set_parallel(MPI_COMM_SELF, atoms, lattice, {3,1,1});
     std::mt19937 rng(1234);
     std::uniform_real_distribution<double> sample(-0.3,0.3);
     const std::array<size_t,2> basis{2,3};
@@ -49,9 +299,12 @@ void check(bool real_geometry, bool real_density)
                 }
         return map;
     };
-    exx.set_Cs(generate('C',0),0);
-    exx.set_Vs(generate('V',1),0);
-    exx.set_Ds(generate('D',2),0.01);
+    const Map original = generate('C', 0);
+    exx.set_Cs(original,0);
+    const Map v = generate('V',1);
+    const Map d = generate('D',2);
+    exx.set_Vs(v,0);
+    exx.set_Ds(d,0.01);
     std::array<Map,3> dc, dv;
     std::array<std::array<Map,3>,3> dcr, dvr;
     for (int a = 0; a < 3; ++a)
@@ -83,41 +336,135 @@ void check(bool real_geometry, bool real_density)
             exx.cal_stress();
         }
         std::vector<Scalar> values{exx.energy};
-        for (const auto& row : exx.Hs)
+        const bool distributed = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
+        const std::set<int> all{0,1};
+        Map gathered;
+        if (distributed)
+        {
+            gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm, exx.Hs, all, all);
+            Map reduced;
+            if (RI::RealBlock::distribute(exx.mpi_comm,exx.Hs,reduced,2,exx.period,std::make_tuple(all,all)))
+                require_same_blocks(gathered,reduced);
+            else if (real_geometry && real_density)
+                throw std::runtime_error("Real H did not use block reduction");
+        }
+        for (const auto& row : (distributed ? gathered : exx.Hs))
             for (const auto& pair : row.second)
                 values.insert(values.end(),pair.second.ptr(),pair.second.ptr()+pair.second.data->size());
+        const size_t start = values.size();
         for (int a = 0; a < 3; ++a)
         {
             for (int i = 0; i < 2; ++i)
             {
-                values.push_back(exx.force[a].at(i));
+                values.push_back(exx.force[a][i]);
             }
             for (int b = 0; b < 3; ++b)
             {
                 values.push_back(exx.stress(a, b));
             }
         }
+        if (distributed && joint)
+        {
+            RI::MPI_Wrapper::mpi_allreduce(values.data()+start, int(values.size()-start), MPI_SUM, exx.mpi_comm);
+        }
         return values;
     };
     const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
-    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, false);
-    const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
-    if (cpu.size() != gpu.size() || cpu.size() != joint.size())
+    if (ranks == 2)
     {
-        throw std::runtime_error("EXX block count mismatch");
-    }
-    double error = 0;
-    for (size_t n = 0; n < cpu.size(); ++n)
-    {
-        const double diff = std::abs(cpu[n] - gpu[n]);
-        const double joint_diff = std::abs(cpu[n] - joint[n]);
-        if (!std::isfinite(diff) || !std::isfinite(joint_diff))
+        // 两个进程各自持有一个中心的导数。
+        exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+        check_geometry(exx,rank,original,real_geometry);
+        const Map local_v{{rank,v.at(rank)}};
+        exx.set_Vs(local_v,0);
+        const auto reference_v = exx.lri.data_pool.at("Vs_");
+        const bool direct_v = RI::GeometryRows::install(exx,local_v,0,RI::GeometryRows::Kind::V);
+        if (direct_v != real_geometry || !exx.flag_finish.Vs ||
+            reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
+            throw std::runtime_error("Incorrect V communication");
+        require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
+        if (real_geometry && real_density) check_crossed(original,rank);
+        exx.lri.data_pool.at("Cs_").split_centres = true;
+        check_density(exx,rank,d,real_density);
+        for (auto& entry : exx.lri.data_pool)
         {
-            throw std::runtime_error("Nonfinite EXX value");
+            if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)
+            {
+                entry.second.Ds_ab.erase(1-rank);
+                entry.second.local_derivative = true;
+            }
         }
-        error = std::max(error, std::max(diff, joint_diff));
     }
-    std::cout << "real_geometry=" << real_geometry << " real_density=" << real_density
+    exx.lri.data_pool.at("Cs_").compact_geometry();
+    exx.lri.data_pool.at("Vs_").compact_geometry();
+    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, ranks == 2);
+    const auto& transposed = exx.lri.data_pool.at("Cs_").real_transpose;
+    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.ptr();
+    const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    if (real_geometry && real_density)
+    {
+        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.ptr() != cached)
+        {
+            throw std::runtime_error("EXX transpose was not reused");
+        }
+    }
+    if (ranks == 1 && real_geometry && real_density)
+    {
+        const Map replacement = generate('C', 3);
+        exx.set_Cs(replacement, 0);
+        if (!transposed.empty() || !exx.lri.data_pool.at("Cs_").real_blocks.empty())
+        {
+            throw std::runtime_error("EXX geometry cache survived an ion step");
+        }
+        exx.set_Cs(original, 0);
+        exx.lri.data_pool.at("Cs_").compact_geometry();
+    }
+    // 用二的幂精确拆开应力矩阵，检查 GPU 收缩和切回 CPU 的路径。
+    for (auto& entry : exx.lri.data_pool)
+    {
+        if (entry.first.find("dCRs_") != 0 && entry.first.find("dVRs_") != 0)
+        {
+            continue;
+        }
+        for (auto& row : entry.second.Ds_ab)
+        {
+            for (auto& block : row.second)
+            {
+                const Scalar scale = row.first == block.first.first ? 0.5 : -2.0;
+                block.second = block.second * (Scalar(1) / scale);
+                entry.second.stress_weights[row.first][block.first] = scale;
+            }
+        }
+    }
+    const auto compact = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    RI::Data_Pack<int, std::array<int, 3>, Scalar>::DerivativeCache shared;
+    for (auto& entry : exx.lri.data_pool)
+    {
+        if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)
+        {
+            entry.second.compact_derivatives(shared);
+        }
+    }
+    const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    double error = 0;
+    for (const auto* result : {&gpu, &joint, &compact, &packed, &restored})
+    {
+        if (cpu.size() != result->size())
+        {
+            throw std::runtime_error("EXX block count mismatch");
+        }
+        for (size_t n = 0; n < cpu.size(); ++n)
+        {
+            const double diff = std::abs(cpu[n] - (*result)[n]);
+            if (!std::isfinite(diff))
+            {
+                throw std::runtime_error("Nonfinite EXX value");
+            }
+            error = std::max(error, diff);
+        }
+    }
+    std::cout << "rank=" << rank << " real_geometry=" << real_geometry << " real_density=" << real_density
               << " entries=" << cpu.size() << " max_error=" << error << std::endl;
     if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
 }
@@ -269,12 +616,22 @@ int main(int argc, char **argv)
 {
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
-    check_local_exchange();
-    check_time_reversal();
-    check_tiles(1);
-    check_tiles(2);
-    check_transform(17, 131, 11);
-    check_transform(262149, 3, 1);
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
+    if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
+    if (ranks == 1)
+    {
+        check_screening();
+        check_local_exchange();
+        check_time_reversal();
+        check_tiles(1);
+        check_tiles(2);
+        check_transform(17, 131, 11);
+        check_transform(262149, 3, 1);
+    }
+    else
+    {
+        check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
+    }
     check(true, true);
     check(true, false);
     check(false, false);

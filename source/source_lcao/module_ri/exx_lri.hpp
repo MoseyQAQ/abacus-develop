@@ -8,6 +8,7 @@
 
 #include "lri_cv_tools.h"
 #include "exx_lri.h"
+#include "exx_progress.h"
 #include "hybrid_image_domain.h"
 #include "source_base/parallel_reduce.h"
 #include "source_base/sph_bessel_recursive.h"
@@ -250,6 +251,183 @@ void Exx_LRI<Tdata>::init_spencer(
 }
 
 
+namespace exx_ions
+{
+// The integration box is distributed without replication. If it fits inside
+// one k-mesh period, no other rank can contribute to the same folded key.
+template<class T>
+bool unique_images(const T& box, const T& period)
+{
+    for (int d = 0; d < 3; ++d)
+    {
+        if (box[d] > period[d])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+template<class LRI, class Blocks>
+Blocks screen(const LRI& lri, const Blocks& blocks, const std::vector<RI::Label::ab>& labels, double threshold)
+{
+    using Filter = typename std::decay<decltype(lri.filter_funcs)>::type::mapped_type;
+    std::vector<Filter> filters;
+    for (const auto label : labels)
+    {
+        filters.push_back(lri.filter_funcs.at(label));
+    }
+    return RI::RI_Tools::filter(blocks, filters, threshold);
+}
+
+#ifdef RI_COMPACT_STRESS
+// Only a one-to-one image map allows storing a scalar per folded key.
+// Screen the weighted block, but retain a reference to the original tensor.
+template<class LRI, class Blocks>
+void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int dir,
+                        const std::vector<RI::Label::ab>& labels, double threshold,
+                        const std::string& key)
+{
+    using namespace RI::Array_Operator;
+    using Pack = typename std::decay<decltype(lri.data_pool)>::type::mapped_type;
+    using Scalar = typename Pack::Scalar;
+    using Filter = RI::MaxBlockFilter<Scalar>;
+    bool default_filter = !labels.empty();
+    for (const auto label : labels)
+    {
+        default_filter = default_filter && lri.filter_funcs.at(label).template target<Filter>() != nullptr;
+    }
+    Blocks kept;
+    decltype(lri.data_pool.at(key).stress_weights) weights;
+    for (const auto& row : dm)
+    {
+        for (const auto& block : row.second)
+        {
+            const auto& image = block.first;
+            const auto delta = LRI_CV_Tools::displacement(ucell, row.first, image);
+            const Scalar weight(delta[dir]);
+            if (weight == Scalar(0) && threshold >= 0)
+            {
+                continue;
+            }
+            bool retain = false;
+            if (default_filter)
+            {
+                retain = Filter::weighted(block.second, weight, threshold);
+            }
+            else
+            {
+                const auto weighted = block.second * weight;
+                for (const auto label : labels)
+                {
+                    if (lri.filter_funcs.at(label)(weighted, threshold))
+                    {
+                        retain = true;
+                        break;
+                    }
+                }
+            }
+            if (retain)
+            {
+                const auto folded = std::make_pair(image.first, image.second % lri.period);
+                kept[row.first][folded] = block.second;
+                weights[row.first][folded] = weight;
+            }
+        }
+    }
+    lri.set_tensors_map2(kept, labels, {{"flag_period", false}, {"flag_filter", false}, {"flag_comm", false}}, key);
+    lri.data_pool.at(key).local_derivative = RI::MPI_Wrapper::mpi_get_size(lri.mpi_comm) > 1;
+    lri.data_pool.at(key).stress_weights = std::move(weights);
+}
+
+// Compact after the Coulomb cache and unscreened gradients have been
+// released. All components in a group have the same original axis.
+template<class Pool>
+void compact_axis(Pool& pool, const std::string& name, bool stress, int axis)
+{
+    using Pack = typename Pool::mapped_type;
+    const std::string suffix = std::to_string(axis) + "_";
+    typename Pack::DerivativeCache shared;
+    pool.at(name + "s_" + suffix).compact_derivatives(shared);
+    if (stress)
+    {
+        for (int dir = 0; dir < 3; ++dir)
+        {
+            pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+        }
+    }
+}
+
+template<class Pool>
+void compact_derivatives(Pool& pool, const std::string& name, bool stress)
+{
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        compact_axis(pool, name, stress, axis);
+    }
+}
+#endif
+
+// Keep the raw derivative until all its stress components have been built.
+// A small force derivative may still pass the independent stress threshold.
+template<class Exx, class Blocks>
+void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gradients,
+                     const std::vector<RI::Label::ab>& labels, const std::string& name,
+                     double grad_cut, double stress_cut, bool stress, bool unique, bool split_centres,
+                     ExxProgress& progress)
+{
+    const bool multi = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
+    const bool prefilter = unique && multi;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        Blocks& dm = gradients[axis];
+        const std::string suffix = std::to_string(axis) + "_";
+        const auto save = [&](const Blocks& data, double threshold, const std::string& key)
+        {
+            if (prefilter)
+            {
+                const Blocks kept = screen(exx.lri, data, labels, threshold);
+                exx.lri.set_tensors_map2(kept, labels, {{"flag_filter", false}, {"flag_comm", !split_centres}}, key);
+#ifdef RI_COMPACT_STRESS
+                exx.lri.data_pool.at(key).local_derivative = split_centres;
+#endif
+            }
+            else
+            {
+                exx.lri.set_tensors_map2(data, labels, {{"threshold_filter", threshold}}, key);
+            }
+        };
+        save(dm, grad_cut, name + "s_" + suffix);
+        progress.advance();
+        if (stress)
+        {
+            for (int dir = 0; dir < 3; ++dir)
+            {
+                const std::string key = name + "Rs_" + suffix + std::to_string(dir) + "_";
+#ifdef RI_COMPACT_STRESS
+                if (unique && (!multi || split_centres) && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+                {
+                    set_compact_stress(exx.lri, ucell, dm, dir, labels, stress_cut, key);
+                    progress.advance();
+                    continue;
+                }
+#endif
+                save(LRI_CV_Tools::cal_dMR(ucell, dm, dir), stress_cut, key);
+                progress.advance();
+            }
+        }
+        dm.clear();
+#ifdef RI_COMPACT_STRESS
+        // dC 的原始块此时已完成该轴全部筛选。dV 仍须等到 C 生成结束。
+        if (split_centres && name == "dC")
+        {
+            compact_axis(exx.lri.data_pool, name, stress, axis);
+        }
+#endif
+    }
+}
+}
+
 template<typename Tdata>
 void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                                   const bool write_cv)
@@ -303,8 +481,57 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, period);
     }
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>>
-        list_As_Vs = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, period_Vs, 2, false);
+    const bool unique_v = exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
+    const bool unique_c = exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm);
+    const bool multi = ranks > 1;
+    bool split_centres = false;
+#ifdef RI_COMPACT_STRESS
+    // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
+    // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
+    auto& lri = this->exx_lri.lri;
+    if (ranks == 2 && unique_c && unique_v && !this->info.unfold_hybrid_images &&
+        inp.nspin == 1 && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+        inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
+        std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
+        typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
+    {
+        const auto& layout = lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
+        const std::size_t images = atoms.size() * period[0] * period[1] * period[2];
+        int full = layout.a01.size() == atoms.size() && layout.a2.size() == images && layout.b01.size() == images;
+        RI::MPI_Wrapper::mpi_allreduce(full, MPI_MIN, this->mpi_comm);
+        split_centres = full != 0;
+    }
+#endif
+    const auto distribute = [&](const std::array<Tcell,Ndim>& range)
+    {
+        auto list = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, range, 2, false);
+        if (split_centres)
+        {
+            // 轮流分配原子，避免同种重元素集中在一个进程。
+            list.first.clear();
+            for (int i = RI::MPI_Wrapper::mpi_get_rank(this->mpi_comm); i < ucell.nat; i += ranks)
+            {
+                list.first.push_back(i);
+            }
+            list.second[0] = RI::Divide_Atoms::traversal_atom_period(atoms, range);
+        }
+        return list;
+    };
+    const auto list_As_Vs = distribute(period_Vs);
+    const auto list_As_Cs = distribute(period_Cs);
+    const bool is_root = GlobalV::MY_RANK == 0;
+    std::size_t tasks = 2 * (1 + (cal_dCV ? 3 : 0) + (calculate_stress ? 9 : 0));
+    for (const auto& settings : this->coulomb_settings)
+    {
+        tasks += list_As_Vs.first.size() * (cal_dCV ? 2 : 1);
+        if (settings.second.first)
+        {
+            tasks += list_As_Cs.first.size();
+        }
+    }
+    ExxProgress progress(multi ? "Init (rank 0)" : "Init", tasks, is_root);
+    ExxProgress* counter = is_root ? &progress : nullptr;
 
     std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> Vs;
     std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, Ndim>>> dVs;
@@ -313,7 +540,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>
             Vs_temp = this->exx_objs[settings_list.first].cv.cal_Vs(ucell,
                 list_As_Vs.first, list_As_Vs.second[0],
-                {{"writable_Vws",true}});
+                {{"writable_Vws",true}}, counter);
         this->exx_objs[settings_list.first].cv.Vws = LRI_CV_Tools::get_CVws(ucell,Vs_temp);
         if (settings_list.first == Conv_Coulomb_Pot_K::Coulomb_Method::Ewald)
         {
@@ -348,34 +575,41 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
             std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, Ndim>>>
                 dVs_temp = this->exx_objs[settings_list.first].cv.cal_dVs(ucell,
                     list_As_Vs.first, list_As_Vs.second[0],
-                    {{"writable_dVws",true}});
+                    {{"writable_dVws",true}}, counter);
             this->exx_objs[settings_list.first].cv.dVws = LRI_CV_Tools::get_dCVws(ucell,dVs_temp);
             dVs = dVs.empty() ? dVs_temp : LRI_CV_Tools::add(dVs, dVs_temp);
         }
     }
-    if (write_cv && GlobalV::MY_RANK == 0)
+    if (write_cv && is_root)
     {
         LRI_CV_Tools::write_Vs_abf(Vs, PARAM.globalv.global_out_dir + "Vs");
     }
+    const std::vector<RI::Label::ab> v_labels{RI::Label::ab::a0b0};
     if (!use_retained_images)
     {
-        this->exx_lri.set_Vs(std::move(Vs), this->info.V_threshold);
+        if (multi && unique_v)
+        {
+            Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
+        }
+#ifdef RI_DIRECT_GEOMETRY
+        if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+#endif
+        {
+            this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+        }
+        Vs.clear();
+        progress.advance();
     }
-
     if (cal_dCV)
     {
-        std::array<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, Ndim>
-            dVs_order = LRI_CV_Tools::change_order(std::move(dVs));
-        this->exx_lri.set_dVs(std::move(dVs_order), this->info.V_grad_threshold);
-        if(calculate_stress)
-        {
-            std::array<std::array<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,3>,3> dVRs = LRI_CV_Tools::cal_dMRs(ucell,dVs_order);
-            this->exx_lri.set_dVRs(std::move(dVRs), this->info.V_grad_R_threshold);
-        }
+        auto ordered = LRI_CV_Tools::change_order(std::move(dVs));
+        dVs.clear();
+        exx_ions::set_derivatives(this->exx_lri, ucell, ordered, v_labels, "dV",
+                                  this->info.V_grad_threshold, this->info.V_grad_R_threshold,
+                                  calculate_stress, unique_v, split_centres, progress);
+        this->exx_lri.flag_finish.dVs = true;
+        this->exx_lri.flag_finish.dVRs = calculate_stress;
     }
-
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>>
-        list_As_Cs = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, period_Cs, 2, false);
 
     std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> Cs;
     std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>> dCs;
@@ -389,20 +623,18 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                         ucell,
                         list_As_Cs.first, list_As_Cs.second[0],
                         { {"cal_dC",cal_dCV},
-                        {"writable_Cws",true}, {"writable_dCws",true}, {"writable_Vws",false}, {"writable_dVws",false}});
+                        {"writable_Cws",true}, {"writable_dCws",true}, {"writable_Vws",false}, {"writable_dVws",false}}, counter);
             std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> &Cs_temp = std::get<0>(Cs_dCs);
-            this->exx_objs[settings_list.first].cv.Cws = LRI_CV_Tools::get_CVws(ucell,Cs_temp);
             Cs = Cs.empty() ? Cs_temp : LRI_CV_Tools::add(Cs, Cs_temp);
 
             if (cal_dCV)
             {
                 std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>> &dCs_temp = std::get<1>(Cs_dCs);
-                this->exx_objs[settings_list.first].cv.dCws = LRI_CV_Tools::get_dCVws(ucell,dCs_temp);
                 dCs = dCs.empty() ? dCs_temp : LRI_CV_Tools::add(dCs, dCs_temp);
             }
         }
     }
-    if (write_cv && GlobalV::MY_RANK == 0)
+    if (write_cv && is_root)
     {
         LRI_CV_Tools::write_Cs_ao(Cs, PARAM.globalv.global_out_dir + "Cs");
     }
@@ -426,26 +658,78 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         this->hybrid_images_period_ = image_period;
         this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, this->hybrid_images_period_);
         this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+        progress.advance();
     }
-    this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold);
-
-    if (cal_dCV)
-    {
-        std::array<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, Ndim>
-            dCs_order = LRI_CV_Tools::change_order(std::move(dCs));
-        this->exx_lri.set_dCs(std::move(dCs_order), this->info.C_grad_threshold);
-        if(calculate_stress)
-        {
-            std::array<std::array<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,3>,3> dCRs = LRI_CV_Tools::cal_dMRs(ucell,dCs_order);
-            this->exx_lri.set_dCRs(std::move(dCRs), this->info.C_grad_R_threshold);
-        }
-    }
-    // Electronic, force and stress contractions use LibRI's distributed tensors.
-    // The original integral lookup caches are no longer needed for this ionic step.
-    for (std::pair<const Conv_Coulomb_Pot_K::Coulomb_Method, Exx_Obj<Tdata>>& object : this->exx_objs)
+    // C generation is the last user of the raw integral caches. LibRI keeps
+    // the retained tensors alive through shared ownership or MPI copies.
+    for (auto& object : this->exx_objs)
     {
         object.second.cv.clear_cache();
     }
+#ifdef RI_COMPACT_STRESS
+    // C 已经用完 Vws、dVws。先释放库仑积分的复数副本，再接收其他进程的 C。
+    if (split_centres)
+    {
+        auto& pool = this->exx_lri.lri.data_pool;
+        pool.at("Vs_").compact_geometry();
+        if (cal_dCV)
+        {
+            exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+        }
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+#endif
+    const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
+    if (multi && unique_c)
+    {
+        Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
+    }
+#ifdef RI_DIRECT_GEOMETRY
+    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
+#endif
+    {
+        this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+    }
+    Cs.clear();
+#ifdef RI_COMPACT_STRESS
+    if ((!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+    {
+        auto& pool = this->exx_lri.lri.data_pool;
+        pool.at("Cs_").split_centres = split_centres;
+        pool.at("Cs_").compact_geometry();
+        if (!split_centres)
+        {
+            pool.at("Vs_").compact_geometry();
+            if (cal_dCV && unique_v)
+            {
+                exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+            }
+        }
+    }
+#endif
+    progress.advance();
+    if (cal_dCV)
+    {
+        auto ordered = LRI_CV_Tools::change_order(std::move(dCs));
+        dCs.clear();
+        exx_ions::set_derivatives(this->exx_lri, ucell, ordered, c_labels, "dC",
+                                  this->info.C_grad_threshold, this->info.C_grad_R_threshold,
+                                  calculate_stress, unique_c, split_centres, progress);
+#ifdef RI_COMPACT_STRESS
+        if (unique_c && !multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+        {
+            exx_ions::compact_derivatives(this->exx_lri.lri.data_pool, "dC", calculate_stress);
+        }
+#endif
+        this->exx_lri.flag_finish.dCs = true;
+        this->exx_lri.flag_finish.dCRs = calculate_stress;
+    }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+    progress.finish();
     ModuleBase::timer::end("Exx_LRI", "cal_exx_ions");
 }
 
@@ -972,8 +1256,19 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 
         if (!p_symrot)
         {
-            this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                this->mpi_comm, std::move(this->exx_lri.Hs), std::get<0>(judge[is]), std::get<1>(judge[is]));
+            bool distributed = false;
+#ifdef RI_REAL_BLOCK_REDUCTION
+            if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
+            {
+                distributed = RI::RealBlock::distribute(this->mpi_comm, this->exx_lri.Hs, this->Hexxs[is],
+                                                        ucell.nat, this->exx_lri.period, judge[is]);
+            }
+#endif
+            if (!distributed)
+            {
+                this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                    this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
+            }
         }
         else
         {

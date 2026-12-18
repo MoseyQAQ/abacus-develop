@@ -5,6 +5,7 @@
 
 
 #include "lri_cv.h"
+#include "exx_progress.h"
 #include "lri_cv_tools.h"
 #include "exx_abfs_ctor_orbs.h"
 #include "ri_util.h"
@@ -137,13 +138,15 @@ auto LRI_CV<Tdata>::cal_datas(
     const std::vector<TAC>& list_A1,
     const std::map<std::string, bool>& flags,
     const T_func_cal_Rcut& func_cal_Rcut,
-    const T_func_DPcal_data<Tresult>& func_DPcal_data)
+    const T_func_DPcal_data<Tresult>& func_DPcal_data,
+    ExxProgress* progress)
 -> std::map<TA,std::map<TAC,Tresult>>
 {
     ModuleBase::TITLE("LRI_CV","cal_datas");
     ModuleBase::timer::start("LRI_CV", "cal_datas");
 
     std::map<TA,std::map<TAC,Tresult>> Datas;
+    std::vector<int> finished(progress ? list_A0.size() : 0);
     #pragma omp parallel
     for(size_t i0=0; i0<list_A0.size(); ++i0)
     {
@@ -172,6 +175,20 @@ auto LRI_CV<Tdata>::cal_datas(
                 // }
             }
         }
+        // The nowait loop can overlap rows. Count each centre only when
+        // all threads have finished their share, without adding a barrier.
+        if (progress)
+        {
+            #pragma omp critical(LRI_CV_progress)
+            {
+#ifdef _OPENMP
+                if (++finished[i0] == omp_get_num_threads())
+#endif
+                {
+                    progress->advance();
+                }
+            }
+        }
     }
     ModuleBase::timer::end("LRI_CV", "cal_datas");
     return Datas;
@@ -183,7 +200,8 @@ auto LRI_CV<Tdata>::cal_Vs(
     const UnitCell &ucell,
     const std::vector<TA> &list_A0,
     const std::vector<TAC> &list_A1,
-    const std::map<std::string,bool> &flags)					// + "writable_Vws"
+    const std::map<std::string,bool> &flags,
+    ExxProgress* progress)					// + "writable_Vws"
 -> std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>
 {
     ModuleBase::TITLE("LRI_CV","cal_Vs");
@@ -196,7 +214,7 @@ auto LRI_CV<Tdata>::cal_Vs(
                                                     std::placeholders::_1,
                                                     std::placeholders::_2);
 
-    return this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_V);
+    return this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_V, progress);
 }
 
 template<typename Tdata>
@@ -204,7 +222,8 @@ auto LRI_CV<Tdata>::cal_dVs(
     const UnitCell &ucell,
     const std::vector<TA> &list_A0,
     const std::vector<TAC> &list_A1,
-    const std::map<std::string,bool> &flags)					// + "writable_dVws"
+    const std::map<std::string,bool> &flags,
+    ExxProgress* progress)					// + "writable_dVws"
 -> std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>>
 {
     ModuleBase::TITLE("LRI_CV","cal_dVs");
@@ -218,7 +237,7 @@ auto LRI_CV<Tdata>::cal_dVs(
                                                     std::placeholders::_1,
                                                     std::placeholders::_2);
 
-    return this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_dV);
+    return this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_dV, progress);
 }
 
 template<typename Tdata>
@@ -226,7 +245,8 @@ auto LRI_CV<Tdata>::cal_Cs_dCs(
     const UnitCell &ucell,
     const std::vector<TA> &list_A0,
     const std::vector<TAC> &list_A1,
-    const std::map<std::string,bool> &flags)					// "cal_dC" + "writable_Cws", "writable_dCws", "writable_Vws", "writable_dVws"
+    const std::map<std::string,bool> &flags,
+    ExxProgress* progress)					// "cal_dC" + "writable_Cws", "writable_dCws", "writable_Vws", "writable_dVws"
 -> std::pair<
         std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>,
         std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>>>
@@ -242,7 +262,7 @@ auto LRI_CV<Tdata>::cal_Cs_dCs(
                                                     std::placeholders::_2);
 
     std::map<TA,std::map<TAC, std::pair<RI::Tensor<Tdata>, std::array<RI::Tensor<Tdata>,3>>>>
-        Cs_dCs_tmp = this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_C_dC);
+        Cs_dCs_tmp = this->cal_datas(ucell,list_A0, list_A1, flags, func_cal_Rcut, func_DPcal_C_dC, progress);
 
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> Cs;
     std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>> dCs;

@@ -143,10 +143,14 @@ template <typename TA, typename Tcell, typename Tdata>
 extern std::map<int, std::map<int, std::map<Abfs::Vector3_Order<double>, std::array<RI::Tensor<Tdata>, 3>>>> get_dCVws(
     const UnitCell& ucell,
     const std::map<TA, std::map<std::pair<TA, std::array<Tcell, 3>>, std::array<RI::Tensor<Tdata>, 3>>>& dCVs);
+template <typename TA, typename TC>
+std::array<double, 3> displacement(const UnitCell& ucell, TA i, const std::pair<TA, TC>& image);
+
 template <typename TA, typename TC, typename Tdata>
-extern std::array<std::array<std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>>, 3>, 3> cal_dMRs(
+std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>> cal_dMR(
     const UnitCell& ucell,
-    const std::array<std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>>, 3>& dMs);
+    const std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>>& dm,
+    int dir);
 
 using TC = std::array<int, 3>;
 using TAC = std::pair<int, TC>;

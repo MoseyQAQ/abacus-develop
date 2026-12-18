@@ -46,12 +46,22 @@ extract_dependency LibDDLA userchba/LibDDLA 0a65e570d3d3bc70e4d53a7e992b2de60abc
     ef872aa94a4ca7733d51e85b8f2ba4becd0536eafb92629b99246ba945b2b63d
 
 mkdir abacus
+libcomm_dir="$ref/LibComm-master"
 case "$variant" in
-    opt|check)
-        # 此版 LibRI 的两个头文件使用 CRLF，仓库补丁统一使用 LF。
-        sed -i 's/\r$//' LibRI/include/RI/physics/Exx.hpp LibRI/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h
+    opt|check|probe)
+        # 此版 LibRI 的部分头文件使用 CRLF，仓库补丁统一使用 LF。
+        sed -i 's/\r$//' LibRI/include/RI/physics/Exx.hpp LibRI/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h \
+            LibRI/include/RI/ri/Data_Pack.h LibRI/include/RI/ri/LRI-set.hpp LibRI/include/RI/ri/LRI.hpp
         patch --fuzz=0 -p1 -d LibRI < "$root/LibRI.patch"
         tar -C "$repo" -cf - CMakeLists.txt cmake source | tar -xf - -C abacus
+        if [[ "$variant" == probe ]]; then
+            # 仅在节点临时目录中添加计时，不更改常规构建及共享依赖。
+            mkdir LibComm
+            cp -r "$libcomm_dir/include" LibComm/
+            libcomm_dir="$dir/LibComm"
+            sed -i 's/\r$//' LibComm/include/Comm/{Comm_Assemble/Comm_Assemble,Comm_Trans/Comm_Trans}.hpp \
+                LibRI/include/RI/{ri/gpu/GPU_Data_Output.h,physics/Exx_Post_2D.hpp}
+        fi
         ;;
     develop)
         git -C "$repo" archive "$baseline" CMakeLists.txt cmake source | tar -xf - -C abacus
@@ -74,6 +84,12 @@ if [[ "$variant" == check ]]; then
         -L/opt/devtools/nvidia/cuda-12.9.1/targets/x86_64-linux/lib -lcublas -lcudart -Ldeps/lib -lddla \
         -L/opt/devtools/saiblas/2603-gnu-avx512/lib -lopenblas -o test_exx
     ./test_exx
+    if [[ $SLURM_NTASKS == 2 && $SLURM_GPUS_ON_NODE == 2 ]]; then
+        source /opt/sai/runtime/mps_mapping.d/${SLURM_JOB_PARTITION}.bash
+        export SLURM_EXPORT_ENV=ALL
+        export OMPI_MCA_plm_slurm_args=--external-launcher PRTE_MCA_plm_slurm_args=--external-launcher
+        mpirun -np 2 -x CUDA_VISIBLE_DEVICES --map-by "$MAP_OPT" --bind-to core ./test_exx
+    fi
     exit
 fi
 
@@ -81,8 +97,13 @@ cmake -G Ninja -S abacus -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILE
     -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CXX_FLAGS_RELEASE='-O3 -DNDEBUG -march=x86-64-v3 -mtune=generic' \
     -DENABLE_NATIVE_OPTIMIZATION=OFF -DENABLE_MPI=ON -DENABLE_OPENMP=ON -DUSE_CUDA=ON -DUSE_CUDA_MPI=ON \
     -DENABLE_LCAO=ON -DENABLE_ELPA=ON -DENABLE_LIBXC=ON -DENABLE_LIBXC_CUDA=ON -DCOMMIT_INFO=OFF \
-    -DENABLE_LIBRI=ON -DENABLE_LIBRI_GPU=ON -DLIBRI_DIR="$dir/LibRI" -DLIBCOMM_DIR="$ref/LibComm-master" \
+    -DENABLE_LIBRI=ON -DENABLE_LIBRI_GPU=ON -DLIBRI_DIR="$dir/LibRI" -DLIBCOMM_DIR="$libcomm_dir" \
     -DDDLA_ROOT="$dir/deps" -DCMAKE_PREFIX_PATH="$dir/deps"
+# CMake 单独检查 LibRI 接口时不带 ABACUS 源码路径。
+if [[ "$variant" == probe ]]; then
+    cp "$root/probe.h" abacus/source/source_base/hse_probe.h
+    patch --fuzz=0 -p1 < "$root/probe.patch"
+fi
 ninja -C build -j28 abacus_std_gpu
 build/abacus_std_gpu --version
 cp build/abacus_std_gpu "$cache/abacus-$variant.$SLURM_JOB_ID"

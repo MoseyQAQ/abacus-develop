@@ -141,7 +141,9 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
     if (exchange.lri.cal_mode != RI::LRI_Cal_Mode::GPU || exchange.flag_save_result.dHs ||
         exchange.flag_save_result.dHRs || !exchange.flag_finish.dCs || !exchange.flag_finish.dVs ||
         !exchange.flag_finish.dCRs || !exchange.flag_finish.dVRs ||
-        RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) != 1 ||
+        (RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) != 1 &&
+         (!exchange.lri.data_pool.at("dCs_0_").local_derivative ||
+          !exchange.lri.data_pool.at("dCRs_0_0_").local_derivative)) ||
         typeid(*exchange.lri.filter_atom) != typeid(RI::Filter_Atom<TA, TAC>) ||
         typeid(*exchange.lri.parallel) != typeid(RI::Parallel_LRI_Equally<int, int, 3, Tdata>))
     {
@@ -165,6 +167,11 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
         {
             this->get_stress()(a, b) = scale * std::real(exchange.stress(a, b));
         }
+    }
+    if (RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) > 1)
+    {
+        RI::MPI_Wrapper::mpi_allreduce(this->get_force().c, 3 * ucell.nat, MPI_SUM, exchange.mpi_comm);
+        RI::MPI_Wrapper::mpi_allreduce(this->get_stress().c, 9, MPI_SUM, exchange.mpi_comm);
     }
     this->flag_finish.force = true;
     this->flag_finish.stress = true;
@@ -278,23 +285,34 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
     std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> density = RI_2D_Comm::split_m2D_ktoR<Tdata>(
         ucell, *this->exx_ptr->p_kv, matrices, pv.para_2d(), nspin, this->exx_spacegroup_symmetry);
 #if defined(__GPU_RI) && defined(__DDLA_RI)
+    const auto& exchange = this->exx_ptr->exx_lri;
+    const bool single = RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) == 1;
+    const auto geometry = exchange.lri.data_pool.find("Cs_");
+    const bool distributed = geometry != exchange.lri.data_pool.end() && geometry->second.split_centres;
     if (nspin == 1 && mix_density && source_A == nullptr && !this->exx_spacegroup_symmetry &&
         !this->exx_ptr->get_info_ri().unfold_hybrid_images &&
         this->exx_ptr->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
-        RI::MPI_Wrapper::mpi_get_size(this->exx_ptr->exx_lri.mpi_comm) == 1 &&
-        RI_2D_Comm::detail::time_reversal_density(*this->exx_ptr->p_kv, matrices))
+        (single || distributed))
     {
-        // The paired contributions are already real. Remove roundoff from
-        // the self-inverse k points before screening and dispatch in LibRI.
-        for (std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>> &row : density.at(0))
+        int real_density = RI_2D_Comm::detail::time_reversal_density(*this->exx_ptr->p_kv, matrices);
+        if (!single)
         {
-            for (std::pair<const TAC, RI::Tensor<Tdata>> &block : row.second)
+            RI::MPI_Wrapper::mpi_allreduce(real_density, MPI_MIN, exchange.mpi_comm);
+        }
+        if (real_density)
+        {
+            // The paired contributions are already real. Remove roundoff from
+            // the self-inverse k points before screening and dispatch in LibRI.
+            for (std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>> &row : density.at(0))
             {
-                Tdata *values = block.second.ptr();
-                const size_t count = block.second.shape.get_shape_all();
-                for (size_t i = 0; i < count; ++i)
+                for (std::pair<const TAC, RI::Tensor<Tdata>> &block : row.second)
                 {
-                    values[i] = std::real(values[i]);
+                    Tdata *values = block.second.ptr();
+                    const size_t count = block.second.shape.get_shape_all();
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        values[i] = std::real(values[i]);
+                    }
                 }
             }
         }

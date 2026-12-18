@@ -1,0 +1,654 @@
+--- a/abacus/source/source_lcao/module_ri/exx_lri.hpp
++++ b/abacus/source/source_lcao/module_ri/exx_lri.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ //=======================
+ // AUTHOR : Peize Lin
+ // DATE :   2022-08-17
+@@ -348,6 +349,7 @@
+     using Pack = typename Pool::mapped_type;
+     const std::string suffix = std::to_string(axis) + "_";
+     typename Pack::DerivativeCache shared;
++    HseProbe::memory(name+".compact_start"+std::to_string(axis));
+     pool.at(name + "s_" + suffix).compact_derivatives(shared);
+     if (stress)
+     {
+@@ -356,6 +358,7 @@
+             pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+         }
+     }
++    HseProbe::memory(name+".compact_end"+std::to_string(axis));
+ }
+ 
+ template<class Pool>
+@@ -380,6 +383,7 @@
+     const bool prefilter = unique && multi;
+     for (int axis = 0; axis < 3; ++axis)
+     {
++        HseProbe::memory(name+".before"+std::to_string(axis));
+         Blocks& dm = gradients[axis];
+         const std::string suffix = std::to_string(axis) + "_";
+         const auto save = [&](const Blocks& data, double threshold, const std::string& key)
+@@ -417,6 +421,7 @@
+             }
+         }
+         dm.clear();
++        HseProbe::memory(name+".screen"+std::to_string(axis));
+ #ifdef RI_COMPACT_STRESS
+         // dC 的原始块此时已完成该轴全部筛选。dV 仍须等到 C 生成结束。
+         if (split_centres && name == "dC")
+@@ -434,6 +439,7 @@
+ {
+     ModuleBase::TITLE("Exx_LRI","cal_exx_ions");
+     ModuleBase::timer::start("Exx_LRI", "cal_exx_ions");
++    HseProbe::Window initProbe("init");
+ 
+     // init_radial_table_ions( cal_atom_centres_core(atom_pairs_core_origin), atom_pairs_core_origin );
+ 
+@@ -591,12 +597,17 @@
+         {
+             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
+         }
++HseProbe::memory("set_V.start");
++{
++    HseProbe::Scope watch("set_V");
+ #ifdef RI_DIRECT_GEOMETRY
+         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+ #endif
+         {
+             this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+         }
++}
++HseProbe::memory("set_V.end");
+         Vs.clear();
+         progress.advance();
+     }
+@@ -662,16 +673,26 @@
+     }
+     // C generation is the last user of the raw integral caches. LibRI keeps
+     // the retained tensors alive through shared ownership or MPI copies.
++    HseProbe::memory("clear_cache.start");
++    {
++        HseProbe::Scope watch("clear_cache");
+     for (auto& object : this->exx_objs)
+     {
+         object.second.cv.clear_cache();
+     }
++    }
++    HseProbe::memory("clear_cache.end");
+ #ifdef RI_COMPACT_STRESS
+     // C 已经用完 Vws、dVws。先释放库仑积分的复数副本，再接收其他进程的 C。
+     if (split_centres)
+     {
+         auto& pool = this->exx_lri.lri.data_pool;
++        HseProbe::memory("compact_V.start");
++        {
++            HseProbe::Scope watch("compact_V");
+         pool.at("Vs_").compact_geometry();
++        }
++        HseProbe::memory("compact_V.end");
+         if (cal_dCV)
+         {
+             exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+@@ -686,19 +707,29 @@
+     {
+         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
+     }
++HseProbe::memory("set_C.start");
++{
++    HseProbe::Scope watch("set_C");
+ #ifdef RI_DIRECT_GEOMETRY
+     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
+ #endif
+     {
+         this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+     }
++}
++HseProbe::memory("set_C.end");
+     Cs.clear();
+ #ifdef RI_COMPACT_STRESS
+     if ((!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+     {
+         auto& pool = this->exx_lri.lri.data_pool;
+         pool.at("Cs_").split_centres = split_centres;
++        HseProbe::memory("compact_C.start");
++        {
++            HseProbe::Scope watch("compact_C");
+         pool.at("Cs_").compact_geometry();
++        }
++        HseProbe::memory("compact_C.end");
+         if (!split_centres)
+         {
+             pool.at("Vs_").compact_geometry();
+@@ -729,6 +760,7 @@
+ #if defined(__GLIBC__)
+     malloc_trim(0);
+ #endif
++    HseProbe::memory("init.end");
+     progress.finish();
+     ModuleBase::timer::end("Exx_LRI", "cal_exx_ions");
+ }
+@@ -1215,6 +1247,8 @@
+ {
+     ModuleBase::TITLE("Exx_LRI","cal_exx_elec");
+     ModuleBase::timer::start("Exx_LRI", "cal_exx_elec");
++    ++HseProbe::state().step;
++    HseProbe::Window exchangeProbe("exx");
+ #ifdef __GPU_RI
+     if (exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+     {
+@@ -1246,7 +1280,9 @@
+     {
+         const std::string suffix = ((PARAM.inp.cal_force || PARAM.inp.cal_stress) ? std::to_string(is) : "");
+ 
++        HseProbe::Scope phase("D.setup");
+         this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, suffix);
++        phase.next("H.setup");
+         this->exx_lri.cal_Hs({ "","",suffix });
+ 
+         if (this->info.unfold_hybrid_images)
+@@ -1256,6 +1292,8 @@
+ 
+         if (!p_symrot)
+         {
++            HseProbe::keys("Hinput",this->exx_lri.Hs);
++            phase.next("H.delivery");
+             bool distributed = false;
+ #ifdef RI_REAL_BLOCK_REDUCTION
+             if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
+@@ -1269,6 +1307,8 @@
+                 this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                     this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
+             }
++            HseProbe::keys("Houtput",this->Hexxs[is]);
++            phase.next("H.post");
+         }
+         else
+         {
+--- a/abacus/source/source_lcao/module_ri/lri_cv.cpp
++++ b/abacus/source/source_lcao/module_ri/lri_cv.cpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ //=======================
+ // AUTHOR : Peize Lin
+ // DATE :   2022-08-17
+@@ -144,6 +145,7 @@
+ {
+     ModuleBase::TITLE("LRI_CV","cal_datas");
+     ModuleBase::timer::start("LRI_CV", "cal_datas");
++    HseProbe::Scope dataProbe("cal_datas");
+ 
+     std::map<TA,std::map<TAC,Tresult>> Datas;
+     std::vector<int> finished(progress ? list_A0.size() : 0);
+--- a/abacus/source/source_lcao/module_ri/ri_2d_comm.hpp
++++ b/abacus/source/source_lcao/module_ri/ri_2d_comm.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ //=======================
+ // AUTHOR : Peize Lin
+ // DATE :   2022-08-17
+@@ -185,6 +186,7 @@
+ {
+     ModuleBase::TITLE("RI_2D_Comm","split_m2D_ktoR");
+     ModuleBase::timer::start("RI_2D_Comm", "split_m2D_ktoR");
++    HseProbe::Window transformProbe("k2r");
+     const TC period = RI_Util::get_Born_vonKarmen_period(kv);
+     std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> mRs_a2D
+         = (period == TC{1, 1, 1})
+--- a/LibRI/include/RI/physics/Exx.hpp
++++ b/LibRI/include/RI/physics/Exx.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ // ===================
+ //  Author: Peize Lin
+ //  date: 2022.06.02
+@@ -111,19 +112,27 @@
+         // Drop the previous screened view and derived blocks before overwriting
+         // the full density. Retain unfiltered values for energy and derivatives.
+         auto& full = this->post_2D.saves[key];
++        HseProbe::Scope phase("D.comm");
+         this->lri.data_pool.erase(key);
++        phase.next("D.fold");
+         {
+             const auto folded = RI_Tools::cal_period(Ds,this->lri.period);
++            HseProbe::keys("Dinput",folded);
++            phase.next("D.comm");
+             const auto all = [](const TA&, const TAC&) { return true; };
+             if (!RealBlock::reduce(this->mpi_comm, folded, full, this->atoms_pos.size(), this->period, all))
+             {
+                 full.clear();
+                 full = this->lri.parallel->comm_tensors_map2(labels,folded);
+             }
++            phase.next("D.cleanup");
+         }
++        HseProbe::keys("Dfull",full);
++        phase.next("D.filter");
+         this->lri.set_tensors_map2(full, labels, {{"threshold_filter", threshold},
+                                    {"flag_comm", false}, {"flag_period", false}}, key);
+         this->lri.data_pool.at(key).split_centres = true;
++        HseProbe::keys("Dscreen",this->lri.data_pool.at(key).Ds_ab);
+     }
+     else
+     {
+@@ -307,6 +316,7 @@
+ 		this->Hs);
+ 
+     const std::string key = "Ds_"+save_names_suffix[2];
++    HseProbe::Scope energyProbe("energy");
+     const auto& density = this->post_2D.saves.at(key);
+     // H is a sum of rank-local contributions. With a replicated D,
+     // cal_energy only needs to reduce the scalar dot product.
+--- a/LibRI/include/RI/physics/Exx_Post_2D.hpp
++++ b/LibRI/include/RI/physics/Exx_Post_2D.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ #pragma once
+ 
+ #include "Exx_Post_2D.h"
+@@ -77,6 +78,7 @@
+ 		plus = std::plus<Tdata>();
+ 	Tdata E = Map_Operator::reduce(E_map, Tdata(0), plus);
+ 
++    HseProbe::Scope reduction("energy.reduce");
+ 	MPI_Wrapper::mpi_allreduce( E, MPI_SUM, this->mpi_comm );
+ 	return E;
+ }
+--- a/LibRI/include/RI/ri/gpu/Sparse_Exx.h
++++ b/LibRI/include/RI/ri/gpu/Sparse_Exx.h
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ #ifndef RI_GPU_SPARSE_EXX_H
+ #define RI_GPU_SPARSE_EXX_H
+ 
+@@ -54,6 +55,7 @@
+     void upload()
+     {
+         if (!count) return;
++        HseProbe::Scope uploadProbe("upload");
+         GPU_Backend::allocate(&device, count, queue);
+         const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
+         std::vector<T> buffer;
+@@ -61,8 +63,14 @@
+         std::size_t sent = 0;
+         const auto flush = [&]() {
+             if (buffer.empty()) return;
++            {
++            HseProbe::Scope transferProbe("h2d");
++            HseProbe::Events events(ddla::ddlaGetStream(queue));
+             GPU_Backend::upload(buffer.size(), buffer.data(), device + sent, queue);
++            events.stop();
+             GPU_Backend::sync(queue);
++            events.collect("h2d");
++            }
+             sent += buffer.size();
+             buffer.clear();
+         };
+@@ -135,7 +143,9 @@
+     // Free pooled pages at the orientation boundary, after the old input
+     // and its row buffers have gone out of scope.
+     GPU_Backend::sync(queue);
++    HseProbe::Scope poolProbe("stage.pool");
+     ExxTiles::trim_pool();
++    poolProbe.next("stage");
+ #endif
+     TensorBuffer<T> data(queue);
+     data.append(ct);
+@@ -273,8 +283,14 @@
+             for (std::size_t i = 0; i < sizes.size(); ++i)
+             {
+                 buffer.resize(sizes[i]*orbitals*cells);
++                {
++                HseProbe::Scope transferProbe("d2h");
++                HseProbe::Events events(ddla::ddlaGetStream(queue));
+                 GPU_Backend::download(buffer.size(),values+offsets[i]*orbitals*cells,buffer.data(),queue);
++                events.stop();
+                 GPU_Backend::sync(queue);
++                events.collect("d2h");
++                }
+                 for (std::size_t j = 0; j < sizes.size(); ++j)
+                     for (std::size_t cell = 0; cell < cells; ++cell)
+                     {
+@@ -418,6 +434,7 @@
+         workspace.queue_ = queue;
+         GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
+         void* stream = ddla::ddlaGetStream(queue);
++        HseProbe::Events events(ddla::ddlaGetStream(queue));
+         const int parts = sizeof(T)/sizeof(double);
+         for (std::size_t s = 0; s+1 < panels.size(); ++s)
+         {
+@@ -451,7 +468,10 @@
+                 ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
+             }
+         }
++        events.stop();
++        HseProbe::Scope waitProbe("sync");
+         GPU_Backend::sync(queue);
++        events.collect("panel");
+         return true;
+     }
+ #endif
+@@ -729,9 +749,13 @@
+     void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
+     {
+         dim.upload(queue);
++        HseProbe::Events events(ddla::ddlaGetStream(queue));
+         GPU_Backend::gemmVbatched(opA, opB, dim.m.data(), dim.n.data(), dim.k.data(),
+             T(1), a, b, T(1), c, dim.m.shapes.size(), queue);
++        events.stop();
++        HseProbe::Scope waitProbe("sync");
+         GPU_Backend::sync(queue);
++        events.collect("single");
+     }
+ 
+     // The first GEMMs write disjoint workspace blocks, so group equal shapes
+@@ -784,6 +808,7 @@
+         last.upload(queue);
+         reduce.upload(queue);
+         out.upload(queue);
++        HseProbe::Events events(ddla::ddlaGetStream(queue));
+         std::size_t offset = 0;
+         for (const auto& group : groups)
+         {
+@@ -806,7 +831,10 @@
+                 offset += count;
+             }
+         }
++        events.stop();
++        HseProbe::Scope waitProbe("sync");
+         GPU_Backend::sync(queue);
++        events.collect("paired");
+     }
+ 
+     void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
+@@ -1000,6 +1028,7 @@
+         &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
+     Blocks c, v, d, h;
+     auto& cp = wrapper(Block::a);
++    HseProbe::Scope realProbe("real");
+     if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
+         return false;
+     // Every contraction starts with a V row. Removing other ranks' rows
+@@ -1018,6 +1047,7 @@
+     auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
+     if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
+     using Buffer = TensorBuffer<Real>;
++    realProbe.next("stage");
+     with_orientations<Real>(queue, c, ct, {&v, &d},
+         [&](const Buffer& data) {
+             Engine first{period, queue, data, c, c, v, d, h, Real(1)};
+@@ -1027,19 +1057,25 @@
+             typename Engine::PanelSum sum(queue,period,c);
+             first.sum = &sum;
+ #endif
++            HseProbe::Scope diagonalProbe("diag1");
+             first.diagonal(true);
+ #ifdef __CUDA
++            diagonalProbe.next("H.scatter");
+             sum.download(h);
+ #endif
+         },
+         [&](const Buffer& data, const Blocks& rows) {
+             Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
++            HseProbe::Scope crossedProbe("cross1");
+             mixed.crossed(true);
++            crossedProbe.next("cross2");
+             mixed.crossed(false);
+         },
+         [&](const Buffer& data) {
++            HseProbe::Scope lastProbe("diag2");
+             Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
+         });
++    realProbe.next("H.convert");
+     for (const auto& row : h)
+         for (const auto& item : row.second)
+         {
+--- a/LibRI/include/RI/ri/gpu/GPU_Data_Output.h
++++ b/LibRI/include/RI/ri/gpu/GPU_Data_Output.h
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ // =================================
+ //  Author: Laiyuan Yang, Peize Lin
+ //  date: 2026.01.01
+@@ -65,10 +66,16 @@
+ 		GPU_Backend::Queue queue,
+ 		const Tdata_CPU fac) const
+ 	{
++        HseProbe::Scope downloadProbe("H.scatter");
+ 		std::vector<Tdata_GPU> h_data(this->totalSize);
++        downloadProbe.next("d2h");
++        HseProbe::Events events(ddla::ddlaGetStream(queue));
+ 		GPU_Backend::download(
+ 			this->totalSize, this->d_data, h_data.data(), queue);
++        events.stop();
+ 		GPU_Backend::sync(queue);
++        events.collect("d2h");
++        downloadProbe.next("H.scatter");
+ 		for(const auto &ptrList_A : this->ptrList)
+ 		{
+ 			for(const auto &ptrList_B : ptrList_A.second)
+--- a/abacus/source/source_hsolver/hsolver_lcao.cpp
++++ b/abacus/source/source_hsolver/hsolver_lcao.cpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ #include "hsolver_lcao.h"
+ 
+ #include "diag_sk_cut.h"
+@@ -48,6 +49,7 @@
+ {
+     ModuleBase::TITLE("HSolverLCAO", "solve");
+     ModuleBase::timer::start("HSolverLCAO", "solve");
++    HseProbe::Window solveProbe("solve");
+ 
+     if (this->method != "pexsi")
+     {
+@@ -115,6 +117,7 @@
+                                          "This method and KPAR setting is not supported for lcao basis in ABACUS!");
+             }
+ 
++            HseProbe::Scope finishProbe("occupations");
+             elecstate::calculate_weights(pes->ekb,
+                                          pes->wg,
+                                          pes->klist,
+@@ -125,11 +128,14 @@
+                                          pes->skip_weights);
+ 
+             elecstate::calEBand(pes->ekb, pes->wg, pes->f_en);
++            finishProbe.next("dm.psi");
+             module_dm::dm_from_psi(this->ParaV, pes->wg, psi, dm);
+         }
++        HseProbe::Scope densityProbe("dm.dmr");
+         dm.cal_dmr(-1);
+         if (!skip_charge)
+         {
++            densityProbe.next("dm.rho");
+             dm2rho(dm.get_dmr_vec(), nspin, &chr, this->nelec, omega, false);
+         }
+     }
+@@ -303,6 +309,7 @@
+ {
+     ModuleBase::timer::start("HSolverLCAO", "parakSolve");
+     // GPU device is already bound by DeviceContext::init() in read_input.cpp
++    HseProbe::Scope sweep("solver.setup");
+     auto& dev_ctx = base_device::DeviceContext::instance();
+     const int local_rank = dev_ctx.get_local_rank();
+     const int device_count = dev_ctx.get_device_count();
+@@ -374,6 +381,7 @@
+     for(int ik_start = 0; ik_start < nks; ik_start += total_active_ranks)
+     {
+         int kpt_assigned = -1; // the k-point assigned to the current MPI process in this iteration
++        sweep.next("solver.setup");
+         // Compute and gather the hk and sk matrices distributed across different processes in parallel,
+         // preparing for subsequent transfer to the GPU for computation.
+         for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
+@@ -387,7 +395,9 @@
+                 sk_mat.resize(nrow * ncol);
+             }
+             ModuleBase::MatrixBlock<T> hk_2D, sk_2D;
++            sweep.next("solver.hs");
+             hs.hs_at_k(ik, hk_2D, sk_2D);
++            sweep.next("solver.gather");
+             int desc_tmp[DESCRIPTOR_ENTRY_COUNT];
+             T* hk_local_ptr = hk_mat.data();
+             T* sk_local_ptr = sk_mat.data();
+@@ -409,6 +419,7 @@
+         }
+ 
+         // diagonalize the Hamiltonian matrix using cusolver
++        sweep.next("solver.diag");
+         psi::Psi<T> psi_local{};
+         if(kpt_assigned != -1)
+         {
+@@ -427,7 +438,9 @@
+         for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
+         {
+             int root = active_ranks[ik % total_active_ranks];
++            sweep.next("solver.broadcast");
+             MPI_Bcast(&(pes->ekb(ik, 0)), nbands, MPI_DOUBLE, root, MPI_COMM_WORLD);
++            sweep.next("solver.scatter");
+             int desc_pool[DESCRIPTOR_ENTRY_COUNT];
+             const int* const psi_local_descriptor = psi_para_local.desc();
+             std::copy(psi_local_descriptor,
+--- a/abacus/source/source_hsolver/diag_lcao.cpp
++++ b/abacus/source/source_hsolver/diag_lcao.cpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ #include "diag_lcao.h"
+ 
+ #include "diago_lapack.h"
+@@ -85,8 +86,11 @@
+ #ifdef __CUDA
+     if (method == "cusolver")
+     {
++        HseProbe::Scope diagProbe("solver.create");
+         DiagoCusolver<T> solver(order, bands);
++        diagProbe.next("solver.run");
+         solver.diag(h, s, psi, eigenvalues);
++        diagProbe.next("solver.destroy");
+     }
+     else
+ #ifdef __CUSOLVERMP
+--- a/abacus/source/source_hsolver/kernels/cuda/diag_cusolver.cu
++++ b/abacus/source/source_hsolver/kernels/cuda/diag_cusolver.cu
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ #include "diag_cusolver.cuh"
+ 
+ #include "source_base/module_device/device_check.h"
+@@ -91,6 +92,7 @@
+         const std::size_t eigenvalue_bytes = sizeof(double) * n;
+         if (h == nullptr)
+         {
++            HseProbe::Scope allocProbe("solver.malloc");
+             CHECK_CUDA(cudaMalloc(&h, matrix_bytes));
+             CHECK_CUDA(cudaMalloc(&s, matrix_bytes));
+             CHECK_CUDA(cudaMalloc(&eigenvalues, eigenvalue_bytes));
+@@ -299,6 +301,7 @@
+ {
+     release_eigenvectors();
+     static_assert(sizeof(std::complex<double>) == sizeof(cuDoubleComplex), "Unexpected complex representation");
++    HseProbe::Scope workProbe("solver.upload");
+     if (!complex_workspace_ || complex_workspace_->order != n)
+     {
+         complex_workspace_.reset(new ComplexWorkspace);
+@@ -309,18 +312,21 @@
+     int& lwork = complex_workspace_->lwork;
+     if (device.work == nullptr)
+     {
++        HseProbe::Scope workspaceProbe("solver.workspace");
+         const cusolverStatus_t query = cusolverDnZhegvd_bufferSize(
+             handle_, problem_type, job, triangle, n, device.h, n, device.s, n, device.eigenvalues, &lwork);
+         check_status(query, "Zhegvd workspace query", n, nbands);
+         const std::size_t work_bytes = sizeof(cuDoubleComplex) * static_cast<std::size_t>(lwork);
+         CHECK_CUDA(cudaMalloc(&device.work, work_bytes));
+     }
++    workProbe.next("solver.gvd");
+     const cusolverStatus_t status = cusolverDnZhegvd(
+         handle_, problem_type, job, triangle, n, device.h, n, device.s, n, device.eigenvalues, device.work, lwork,
+         device.info);
+     check_status(status, "Zhegvd", n, nbands);
+     const int info = device.read_info();
+     check_info(info, "Zhegvd", n, nbands);
++    workProbe.next("solver.download");
+     device.download(n, nbands, w, v);
+ }
+ 
+--- a/LibComm/include/Comm/Comm_Assemble/Comm_Assemble.hpp
++++ b/LibComm/include/Comm/Comm_Assemble/Comm_Assemble.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ //=======================
+ // AUTHOR : Peize Lin
+ // DATE :   2022-07-06
+@@ -26,7 +27,10 @@
+ 	const Tkeys_require &keys_require,
+ 	Tdatas_require &datas_require)
+ {
++    const double keysStart = HseProbe::now();
+ 	const std::vector<std::vector<Tkey>> keys_trans = comm_keys.trans( datas_provide, keys_require );
++    HseProbe::trace("key_exchange",-1,keysStart,0);
++    const double dataStart = HseProbe::now();
+ 	comm_trans.traverse_isend = [&](
+ 		const Tdatas_provide &datas_provide,
+ 		const int rank_isend,
+@@ -36,6 +40,7 @@
+ 			func(key, this->get_value_provide(key, datas_provide));
+ 	};
+ 	comm_trans.communicate(datas_provide, datas_require);
++    HseProbe::trace("data_exchange",-1,dataStart,0);
+ }
+ 
+ }
+\ No newline at end of file
+--- a/LibComm/include/Comm/Comm_Trans/Comm_Trans.hpp
++++ b/LibComm/include/Comm/Comm_Trans/Comm_Trans.hpp
+@@ -1,3 +1,4 @@
++#include "source_base/hse_probe.h"
+ //=======================
+ // AUTHOR : Peize Lin
+ // DATE :   2022-01-05
+@@ -114,6 +115,7 @@
+ 	MPI_Request &request_isend,
+ 	std::atomic<std::size_t> &memory_max_isend)
+ {
++    const double packStart = HseProbe::now();
+ 	std::stringstream ss_isend;
+ 	{
+ 		cereal::BinaryOutputArchive oar(ss_isend);
+@@ -132,8 +134,11 @@
+ 		ss_isend.rdbuf()->pubseekpos(0);		// 返回size_item的占位，序列化真正的size_item值
+ 		oar(size_item);
+ 	} // end cereal::BinaryOutputArchive
++    HseProbe::trace("pack",rank_isend,packStart,0);
++    const double copyStart = HseProbe::now();
+ 	const std::size_t exponent_align = this->cereal_func.align_stringstream(ss_isend);
+ 	str_isend = ss_isend.str();
++    HseProbe::trace("copy",rank_isend,copyStart,str_isend.size());
+ 	memory_max_isend.store( std::max(str_isend.size()*sizeof(char), memory_max_isend.load()) );
+ 	this->cereal_func.mpi_isend(str_isend, exponent_align, rank_isend, this->tag_data, this->mpi_comm, request_isend);
+ }
+@@ -148,7 +153,10 @@
+ 	std::atomic_flag &lock_set_value,
+ 	std::atomic<std::size_t> &memory_max_recv)
+ {
++    const double receiveStart = HseProbe::now();
+ 	std::vector<char> buffer_recv = this->cereal_func.mpi_mrecv(message_recv, status_recv);
++    HseProbe::trace("receive",status_recv.MPI_SOURCE,receiveStart,buffer_recv.size());
++    const double unpackStart = HseProbe::now();
+ 
+ 	std::stringstream ss_recv;
+ 	ss_recv.rdbuf()->pubsetbuf(buffer_recv.data(), buffer_recv.size());
+@@ -206,9 +214,14 @@
+ 
+ 				this->set_value_recv (std::move(key), std::move(value), datas_local);
+ 			}
++            HseProbe::trace("unpack",status_recv.MPI_SOURCE,unpackStart,0);
++            const double mergeStart = HseProbe::now();
+ 			while (lock_set_value.test_and_set(std::memory_order_seq_cst)) std::this_thread::yield();
++            const double mergeLocked = HseProbe::now();
+ 			this->add_datas (std::move(datas_local), datas_recv);
+ 			lock_set_value.clear(std::memory_order_seq_cst);
++            HseProbe::trace("merge",status_recv.MPI_SOURCE,mergeLocked,0);
++            HseProbe::trace("merge_with_wait",status_recv.MPI_SOURCE,mergeStart,0);
+ 		}
+ 		else
+ 		{
