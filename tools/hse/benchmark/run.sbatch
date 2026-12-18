@@ -3,6 +3,7 @@
 #SBATCH --partition=4V100,16V100
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
+#SBATCH --output=../../../slurm-log/slurm-%j.out
 #SBATCH --gpus-per-node=1
 #SBATCH --qos=rush-1o2gpu
 

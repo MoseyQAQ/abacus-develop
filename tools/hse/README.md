@@ -6,9 +6,12 @@
 
 ## SAI 构建
 
-在仓库根目录运行。脚本从 `abacus/3.11.0-beta15-auto` 使用现有的 DDLA 动态库，校验依赖源码归档后在节点临时目录应用补丁。需要指定账户时，在 `sbatch` 后加 `-A` 和账户名。
+从仓库根目录提交构建任务。仓库的上一级是项目目录（本项目为 `code/`），用于存放 `slurm-log/`、`benchmark/` 和 `pp_orb/`。Slurm 在脚本执行前打开输出文件，因此首次提交前需要创建日志目录。构建与算例的标准输出、错误输出统一保存在 `slurm-log/slurm-<作业号>.out`。
+
+脚本从 `abacus/3.11.0-beta15-auto` 使用现有的 DDLA 动态库，校验依赖源码归档后在节点临时目录应用补丁。需要指定账户时，在 `sbatch` 后加 `-A` 和账户名。
 
 ```bash
+mkdir -p ../slurm-log
 sbatch tools/hse/build.sbatch
 sbatch --qos=rush-1o2gpu --gpus-per-node=1 tools/hse/build.sbatch check
 ```
@@ -17,13 +20,13 @@ sbatch --qos=rush-1o2gpu --gpus-per-node=1 tools/hse/build.sbatch check
 
 ## 复测
 
-在仓库根目录执行以下命令。先完成默认的 opt 构建。将 APNS v1 的 `apns-pseudopotentials-v1` 与 `apns-orbitals-efficiency-v1` 放在 `pp_orb/` 下，或将 `pp_orb` 链接至已有目录。算例目录约定为 `benchmark/版本/材料`，以保证 INPUT 的相对路径有效。
+在仓库根目录执行以下命令。先完成默认的 opt 构建。将 APNS v1 的 `apns-pseudopotentials-v1` 与 `apns-orbitals-efficiency-v1` 放在 `../pp_orb/` 下，或将 `../pp_orb` 链接至已有目录。算例目录约定为 `../benchmark/版本/材料`，以保证 INPUT 的相对路径有效。
 
 ```bash
 set -e
 scripts="$PWD/tools/hse/benchmark"
-mkdir -p benchmark
-cd benchmark
+mkdir -p ../benchmark ../slurm-log
+cd ../benchmark
 for version in beta15-pulay opt; do
     mkdir "$version"
     for material in PbTiO3 BaTiO3 SrTiO3 HfO2; do
@@ -40,7 +43,7 @@ for version in beta15-pulay opt; do
 done
 ```
 
-全部结束后在 `benchmark` 下执行 `python3 ../tools/hse/benchmark/compare.py`。若官方版因 DDLA 显存不足而终止，脚本只报告优化版用时和显存，不计算该项加速比及数值差异。
+全部结束后在同一终端的 `benchmark` 目录执行 `python3 "$scripts/compare.py"`。若官方版因 DDLA 显存不足而终止，脚本只报告优化版用时和显存，不计算该项加速比及数值差异。
 
 ## 2026-12-18 复测
 

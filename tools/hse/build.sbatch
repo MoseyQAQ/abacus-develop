@@ -3,6 +3,7 @@
 #SBATCH --partition=4V100
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
+#SBATCH --output=../slurm-log/slurm-%j.out
 #SBATCH --gpus-per-node=4
 #SBATCH --qos=rush-gpu
 # 从仓库根目录提交 sbatch tools/hse/build.sbatch，使用当前工作树（含未提交的更改）。
