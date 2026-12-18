@@ -202,7 +202,7 @@
  // ===================
  //  Author: Peize Lin
  //  date: 2022.06.02
-@@ -111,19 +112,27 @@
+@@ -111,19 +112,32 @@
          // Drop the previous screened view and derived blocks before overwriting
          // the full density. Retain unfiltered values for energy and derivatives.
          auto& full = this->post_2D.saves[key];
@@ -222,6 +222,11 @@
 +            phase.next("D.cleanup");
          }
 +        HseProbe::keys("Dfull",full);
++        if (HseProbe::symmetry() && HseProbe::state().step <= 3)
++        {
++            HseProbe::Scope check("probe.symmetry");
++            HseProbe::adjoint("Dfull",full,full,this->period);
++        }
 +        phase.next("D.filter");
          this->lri.set_tensors_map2(full, labels, {{"threshold_filter", threshold},
                                     {"flag_comm", false}, {"flag_period", false}}, key);
@@ -230,7 +235,7 @@
      }
      else
      {
-@@ -307,6 +316,7 @@
+@@ -307,6 +321,7 @@
  		this->Hs);
  
      const std::string key = "Ds_"+save_names_suffix[2];
@@ -260,7 +265,15 @@
  #ifndef RI_GPU_SPARSE_EXX_H
  #define RI_GPU_SPARSE_EXX_H
  
-@@ -54,6 +55,7 @@
+@@ -9,6 +10,7 @@
+ #include "../../global/Blas_Interface-Tensor.h"
+ #include <unordered_map>
+ #include "../../global/MPI_Wrapper.h"
++#include "../../comm/Real_Block_Reduce.h"
+ #include "Dim.h"
+ #include "GPU_Data_Mul.h"
+ #include "GPU_Data_Output.h"
+@@ -54,6 +56,7 @@
      void upload()
      {
          if (!count) return;
@@ -268,7 +281,7 @@
          GPU_Backend::allocate(&device, count, queue);
          const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
          std::vector<T> buffer;
-@@ -61,8 +63,14 @@
+@@ -61,8 +64,14 @@
          std::size_t sent = 0;
          const auto flush = [&]() {
              if (buffer.empty()) return;
@@ -283,7 +296,7 @@
              sent += buffer.size();
              buffer.clear();
          };
-@@ -135,7 +143,9 @@
+@@ -135,7 +144,9 @@
      // Free pooled pages at the orientation boundary, after the old input
      // and its row buffers have gone out of scope.
      GPU_Backend::sync(queue);
@@ -293,7 +306,7 @@
  #endif
      TensorBuffer<T> data(queue);
      data.append(ct);
-@@ -273,8 +283,14 @@
+@@ -273,8 +284,14 @@
              for (std::size_t i = 0; i < sizes.size(); ++i)
              {
                  buffer.resize(sizes[i]*orbitals*cells);
@@ -308,7 +321,7 @@
                  for (std::size_t j = 0; j < sizes.size(); ++j)
                      for (std::size_t cell = 0; cell < cells; ++cell)
                      {
-@@ -418,6 +434,7 @@
+@@ -418,6 +435,7 @@
          workspace.queue_ = queue;
          GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
          void* stream = ddla::ddlaGetStream(queue);
@@ -316,7 +329,7 @@
          const int parts = sizeof(T)/sizeof(double);
          for (std::size_t s = 0; s+1 < panels.size(); ++s)
          {
-@@ -451,7 +468,10 @@
+@@ -451,7 +469,10 @@
                  ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
              }
          }
@@ -327,7 +340,7 @@
          return true;
      }
  #endif
-@@ -729,9 +749,13 @@
+@@ -729,9 +750,13 @@
      void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
      {
          dim.upload(queue);
@@ -341,7 +354,7 @@
      }
  
      // The first GEMMs write disjoint workspace blocks, so group equal shapes
-@@ -784,6 +808,7 @@
+@@ -784,6 +809,7 @@
          last.upload(queue);
          reduce.upload(queue);
          out.upload(queue);
@@ -349,7 +362,7 @@
          std::size_t offset = 0;
          for (const auto& group : groups)
          {
-@@ -806,7 +831,10 @@
+@@ -806,7 +832,10 @@
                  offset += count;
              }
          }
@@ -360,15 +373,27 @@
      }
  
      void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
-@@ -1000,6 +1028,7 @@
+@@ -1000,8 +1029,19 @@
          &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
      Blocks c, v, d, h;
      auto& cp = wrapper(Block::a);
 +    HseProbe::Scope realProbe("real");
      if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
          return false;
++    const int step = HseProbe::state().step;
++    const bool inspect = HseProbe::symmetry() && cp.split_centres;
++    const bool compare_cross = inspect && step <= 3;
++    if (inspect)
++    {
++        HseProbe::Scope check("probe.symmetry");
++        if (step == 1) HseProbe::adjoint("V",v,v,period);
++        HseProbe::adjoint("Dscreen",d,d,period);
++    }
++    Blocks cross1, cross2;
      // Every contraction starts with a V row. Removing other ranks' rows
-@@ -1018,6 +1047,7 @@
+     // partitions all four terms without splitting any inner product.
+     if (cp.split_centres)
+@@ -1018,6 +1058,7 @@
      auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
      if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
      using Buffer = TensorBuffer<Real>;
@@ -376,7 +401,7 @@
      with_orientations<Real>(queue, c, ct, {&v, &d},
          [&](const Buffer& data) {
              Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-@@ -1027,19 +1057,25 @@
+@@ -1027,19 +1068,47 @@
              typename Engine::PanelSum sum(queue,period,c);
              first.sum = &sum;
  #endif
@@ -390,14 +415,36 @@
          [&](const Buffer& data, const Blocks& rows) {
              Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
 +            HseProbe::Scope crossedProbe("cross1");
++            if (compare_cross) HseProbe::capture<Blocks>() = &cross1;
              mixed.crossed(true);
++            if (compare_cross) HseProbe::capture<Blocks>() = &cross2;
 +            crossedProbe.next("cross2");
              mixed.crossed(false);
++            HseProbe::capture<Blocks>() = nullptr;
          },
          [&](const Buffer& data) {
 +            HseProbe::Scope lastProbe("diag2");
              Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
          });
++    if (compare_cross)
++    {
++        HseProbe::Scope check("probe.symmetry");
++        const auto merge = [&](Blocks& local)
++        {
++            RealBlock::Map converted, global;
++            for (const auto& row : local)
++                for (const auto& item : row.second)
++                    converted[row.first][item.first] = Global_Func::convert<RealBlock::Scalar>(item.second);
++            local.clear();
++            if (!RealBlock::reduce(comm, converted, global, 135, period,
++                                   [](int, const RealBlock::Key&){return true;}))
++                throw std::runtime_error("Probe cross reduction failed");
++            return global;
++        };
++        const RealBlock::Map x = merge(cross1);
++        const RealBlock::Map y = merge(cross2);
++        HseProbe::adjoint("cross",x,y,period);
++    }
 +    realProbe.next("H.convert");
      for (const auto& row : h)
          for (const auto& item : row.second)
@@ -426,6 +473,19 @@
  		for(const auto &ptrList_A : this->ptrList)
  		{
  			for(const auto &ptrList_B : ptrList_A.second)
+@@ -77,6 +84,12 @@
+ 				Tensor<Tdata_CPU> D_output(pack.shape);
+ 				download_data_impl(D_output, h_data, pack, Same_data_layout());
+ 
++                using Blocks = std::map<TA,std::map<TAC,Tensor<Tdata_CPU>>>;
++                if (Blocks* captured = HseProbe::capture<Blocks>())
++                {
++                    Tensor<Tdata_CPU>& t = (*captured)[ptrList_A.first][ptrList_B.first];
++                    LRI_Cal_Aux::add_Ds(D_output.copy(), t, fac);
++                }
+ 				Tensor<Tdata_CPU> &D_result = Ds_result[ptrList_A.first][ptrList_B.first];
+ 				LRI_Cal_Aux::add_Ds(std::move(D_output), D_result, fac);
+ 			}
 --- a/abacus/source/source_hsolver/hsolver_lcao.cpp
 +++ b/abacus/source/source_hsolver/hsolver_lcao.cpp
 @@ -1,3 +1,4 @@
@@ -490,7 +550,15 @@
              int desc_tmp[DESCRIPTOR_ENTRY_COUNT];
              T* hk_local_ptr = hk_mat.data();
              T* sk_local_ptr = sk_mat.data();
-@@ -409,6 +419,7 @@
+@@ -402,6 +412,7 @@
+                       const_cast<int*>(mat_para_global.desc()),
+                       hk_local_ptr, 1, 1, desc_tmp,
+                       mat_para_global.ictxt());
++            sweep.next("solver.gatherS");
+             Cpxgemr2d(nrow, ncol, sk_2D.p, 1, 1,
+                       const_cast<int*>(mat_para_global.desc()),
+                       sk_local_ptr, 1, 1, desc_tmp,
+@@ -409,6 +420,7 @@
          }
  
          // diagonalize the Hamiltonian matrix using cusolver
@@ -498,7 +566,7 @@
          psi::Psi<T> psi_local{};
          if(kpt_assigned != -1)
          {
-@@ -427,7 +438,9 @@
+@@ -427,7 +439,9 @@
          for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
          {
              int root = active_ranks[ik % total_active_ranks];
@@ -652,3 +720,88 @@
  		}
  		else
  		{
+--- a/LibRI/include/RI/physics/Exx_Gradient.h
++++ b/LibRI/include/RI/physics/Exx_Gradient.h
+@@ -30,6 +30,7 @@
+     const Blocks& Y0;
+ 
+     const Blocks* transpose = nullptr;
++    mutable HseProbe::GradientCheck<Blocks> check;
+ 
+     // Complex derivatives retain the original dot product.
+     static Tensor<T> expand(const Tensor<T>& g) { return g; }
+@@ -127,7 +128,9 @@
+         Blocks unused;
+         const Engine x{exx.period, queue, data, support, C, V, X, unused, U(1)};
+         const Engine y{exx.period, queue, data, support, C, V, Y, unused, U(1)};
+-        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain) {
++        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain, int pass) {
++            if (HseProbe::symmetry()) check.check(pass,reverse,i,k,g);
++            HseProbe::Timer timer(check.projection);
+             Projection projection{g};
+             for (std::size_t n = 0; n < derivatives.size(); ++n)
+             {
+@@ -142,13 +145,13 @@
+         };
+         // Only the first diagonal term and one crossed orientation enter
+         // the strain derivative. Share these with the force calculation.
+-        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
++        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true,0); });
+         if (force)
+-            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
++            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false,1); });
+         if (force || reverse)
+-            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
++            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse,2); });
+         if (force || !reverse)
+-            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
++            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse,3); });
+     }
+ 
+     // Derivatives of the screened Coulomb interaction have support
+@@ -165,6 +168,7 @@
+         Blocks unused;
+         const auto accumulate = [&](const TA& i, const Key& j, const Mat& g,
+                                     bool left, bool right, bool strain) {
++            HseProbe::Timer timer(check.projection);
+             Projection projection{g};
+             for (std::size_t n = 0; n < derivatives.size(); ++n)
+             {
+@@ -244,9 +248,21 @@
+         if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
+         ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
+                              MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
+-        coefficients(false, dc, c_support, progress);
+-        coefficients(true, dc, c_support, progress);
+-        coulomb(dv, v_support, progress);
++        const auto measure = [&](const char* label, const auto& work) {
++            check.projection = check.diagnostic = 0;
++            const double start = HseProbe::now();
++            work();
++            const double elapsed = HseProbe::now()-start;
++            FILE* file = std::fopen((HseProbe::prefix()+"-gradient.log").c_str(),"a");
++            if (!file) throw std::runtime_error("Cannot open EXX gradient log");
++            std::fprintf(file,"%s %.7f %.7f %.7f %.7f\n",label,
++                         elapsed-check.projection-check.diagnostic,check.projection,check.diagnostic,elapsed);
++            std::fclose(file);
++        };
++        measure("dC.forward",[&](){ coefficients(false, dc, c_support, progress); });
++        measure("dC.reverse",[&](){ coefficients(true, dc, c_support, progress); });
++        if (HseProbe::symmetry()) check.finish();
++        measure("dV",[&](){ coulomb(dv, v_support, progress); });
+         progress.finish();
+     }
+ };
+@@ -274,6 +290,12 @@
+             if (unpack_real(X,x) && unpack_real(Y,y) &&
+                 geometry_blocks(cp,c) && geometry_blocks(vp,v))
+             {
++                if (HseProbe::symmetry())
++                {
++                    HseProbe::adjoint("V.force",v,v,exx.period);
++                    HseProbe::adjoint("Dscreen.force",x,x,exx.period);
++                    HseProbe::adjoint("Dfull.force",y,y,exx.period);
++                }
+                 Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose}.run();
+                 return;
+             }
