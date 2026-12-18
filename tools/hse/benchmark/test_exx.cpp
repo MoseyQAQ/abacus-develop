@@ -884,6 +884,47 @@ void check_local_exchange()
     }
 }
 
+void check_spin_mesh()
+{
+    using Vector = ModuleBase::Vector3<double>;
+    using RI_2D_Comm::detail::time_reversal_density;
+    const Vector gamma(0,0,0);
+    const Vector k(1.0/3,0,0);
+    std::vector<Vector> points{k,gamma,gamma,k};
+    std::vector<int> spin{1,0,1,0};
+    std::vector<double> weights{2.0/3,1.0/3,1.0/3,2.0/3};
+    std::vector<Scalar> a(4,Scalar(1,0));
+    std::vector<Scalar> b(4,Scalar(0.5,1e-16));
+    std::vector<Scalar> pair(4,Scalar(0.5,-0.25));
+    std::vector<const std::vector<Scalar>*> matrices{&pair,&a,&b,&pair};
+    const auto expect = [&](int channels, int left, int right) {
+        const std::array<int,2> valid = time_reversal_density(channels,3,spin,points,weights,matrices);
+        if (valid[0] != left || valid[1] != right)
+            throw std::runtime_error("Spin-resolved k-pair check failed");
+    };
+    expect(2,1,1);
+    expect(4,0,0);
+    b[1] = Scalar(0.5,1e-9);
+    expect(2,1,0);
+    b[1] = Scalar(0.5,0);
+    points[1] = k;
+    expect(2,0,1);
+    points[1] = gamma;
+    weights[3] = 0.5;
+    expect(2,0,1);
+    weights[3] = 2.0/3;
+    spin[0] = 2;
+    expect(2,0,0);
+    spin[0] = 1;
+    matrices.pop_back();
+    expect(2,0,1);
+    matrices = {&a,&pair};
+    points = {gamma,k};
+    weights = {2.0/3,4.0/3};
+    spin = {0,0};
+    expect(1,1,0);
+}
+
 void check_time_reversal()
 {
     using RI_2D_Comm::detail::real_at_invariant_k;
@@ -1015,6 +1056,7 @@ int main(int argc, char **argv)
         check_screening();
         check_local_exchange();
         check_time_reversal();
+        check_spin_mesh();
         check_tiles(1);
         check_tiles(2);
         check_transform(17, 131, 11);

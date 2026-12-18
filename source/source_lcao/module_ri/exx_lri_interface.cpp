@@ -289,25 +289,35 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
     const bool single = RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) == 1;
     const auto geometry = exchange.lri.data_pool.find("Cs_");
     const bool distributed = geometry != exchange.lri.data_pool.end() && geometry->second.split_centres;
-    if (nspin == 1 && mix_density && source_A == nullptr && !this->exx_spacegroup_symmetry &&
+    if ((nspin == 1 || nspin == 2) && mix_density && source_A == nullptr && !this->exx_spacegroup_symmetry &&
         !this->exx_ptr->get_info_ri().unfold_hybrid_images &&
-        this->exx_ptr->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
-        (single || distributed))
+        exchange.lri.cal_mode == RI::LRI_Cal_Mode::GPU && (single || distributed))
     {
-        int real_density = RI_2D_Comm::detail::time_reversal_density(*this->exx_ptr->p_kv, matrices);
+        const K_Vectors& mesh = *this->exx_ptr->p_kv;
+        std::array<int, 2> real_density = {0, 0};
+        if (matrices.size() == static_cast<size_t>(mesh.get_nks()) &&
+            (nspin == 1 || (mesh.get_spin_mult() == 2 && mesh.is_uniform_mp())))
+        {
+            real_density = RI_2D_Comm::detail::time_reversal_density(
+                nspin, mesh.get_nkstot_nospin(), mesh.isk, mesh.kvec_d, mesh.wk, matrices);
+        }
         if (!single)
         {
-            RI::MPI_Wrapper::mpi_allreduce(real_density, MPI_MIN, exchange.mpi_comm);
+            RI::MPI_Wrapper::mpi_allreduce(real_density.data(), nspin, MPI_MIN, exchange.mpi_comm);
         }
-        if (real_density)
+        for (int spin = 0; spin < nspin; ++spin)
         {
-            // The paired contributions are already real. Remove roundoff from
-            // the self-inverse k points before screening and dispatch in LibRI.
-            for (std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>> &row : density.at(0))
+            if (!real_density[spin])
             {
-                for (std::pair<const TAC, RI::Tensor<Tdata>> &block : row.second)
+                continue;
+            }
+            // Paired terms are already real. Drop only the invariant-point
+            // roundoff in the channel that passed on every rank.
+            for (std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>>& row : density.at(spin))
+            {
+                for (std::pair<const TAC, RI::Tensor<Tdata>>& block : row.second)
                 {
-                    Tdata *values = block.second.ptr();
+                    Tdata* values = block.second.ptr();
                     const size_t count = block.second.shape.get_shape_all();
                     for (size_t i = 0; i < count; ++i)
                     {
