@@ -109,7 +109,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1077 @@
+@@ -0,0 +1,1083 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -243,6 +243,12 @@
 +            cross(part, rows);
 +        }
 +    }
++#ifdef __CUDA
++    // Free pooled pages at the orientation boundary, after the old input
++    // and its row buffers have gone out of scope.
++    GPU_Backend::sync(queue);
++    ExxTiles::trim_pool();
++#endif
 +    TensorBuffer<T> data(queue);
 +    data.append(ct);
 +    for (const auto* blocks : shared) data.append(*blocks);
