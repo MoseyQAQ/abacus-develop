@@ -7,6 +7,7 @@
 #define RI_2D_COMM_HPP
 #include "ri_2d_comm.h"
 #include "ri_util.h"
+#include "source_base/module_external/blas_connector.h"
 #include "source_base/tool_title.h"
 #include "source_base/timer.h"
 #include "source_lcao/lcao_domain.h"
@@ -18,6 +19,7 @@
 #include <RI/comm/mix/Communicate_Tensors_Map.h>
 #include <RI/global/Global_Func-2.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <stdexcept>
@@ -26,15 +28,91 @@
 #include <omp.h>
 #endif
 
-inline RI::Tensor<double> tensor_conj(const RI::Tensor<double>& t) { return t; }
-inline RI::Tensor<std::complex<double>> tensor_conj(const RI::Tensor<std::complex<double>>& t)
+namespace RI_2D_Comm
 {
-    RI::Tensor<std::complex<double>> r(t.shape);
-    for (int i = 0; i < t.data->size(); ++i) {
-        (*r.data)[i] = std::conj((*t.data)[i]);
+namespace detail
+{
+// 在一组 R 上同时计算 sum_k exp(-ikR) D(k)，不为每个 (k,R) 复制密度矩阵。
+// 时间反演配对项取实部，未配对项保留完整复数。两组独立累加。
+template <typename T>
+struct KBlock
+{
+    const T* matrix;
+    ModuleBase::Vector3<double> k;
+};
+
+template <typename T>
+void transform_cells(const std::vector<KBlock<T>>& blocks,
+                     const std::vector<ModuleBase::Vector3<double>>& positions,
+                     const size_t elements,
+                     const double spin_factor,
+                     std::vector<T>& result)
+{
+    if (blocks.empty() || elements == 0)
+    {
+        return;
     }
-    return r;
+    const int rows = positions.size();
+    // 限制每个线程的打包空间，即使轨道数或 k 点数增加也无需复制全部输入。
+    const size_t tile = std::min<size_t>(elements, 262144);
+    const size_t panel = std::min<size_t>(64, 262144 / tile);
+    std::vector<T> phase(rows * panel);
+    std::vector<T> packed(panel * tile);
+    for (size_t first = 0; first < blocks.size(); first += panel)
+    {
+        const int count = std::min(panel, blocks.size() - first);
+        for (int ik = 0; ik < count; ++ik)
+        {
+            const KBlock<T>& block = blocks[first + ik];
+            for (int ir = 0; ir < rows; ++ir)
+            {
+                const double angle = -ModuleBase::TWO_PI * (block.k * positions[ir]);
+                const std::complex<double> value = std::exp(ModuleBase::IMAG_UNIT * angle);
+                phase[ir * count + ik] = RI::Global_Func::convert<T>(value) * spin_factor;
+            }
+        }
+        for (size_t offset = 0; offset < elements; offset += tile)
+        {
+            const int width = std::min(tile, elements - offset);
+            for (int ik = 0; ik < count; ++ik)
+            {
+                std::copy_n(blocks[first + ik].matrix + offset, width, packed.data() + ik * width);
+            }
+            // 大矩阵每次只处理一个 R，避免 BLAS 整数步长溢出。
+            const int stride = rows == 1 ? width : static_cast<int>(elements);
+            const T one(1);
+            BlasConnector::gemm('N', 'N', rows, width, count, one, phase.data(), count,
+                                packed.data(), width, one, result.data() + offset, stride);
+        }
+    }
 }
+
+struct Orbital
+{
+    int atom;
+    int orbital;
+    int spin;
+    size_t size;
+};
+
+inline std::vector<Orbital> local_orbitals(const UnitCell& ucell,
+                                           const Parallel_Blkcyclic& pv,
+                                           const int count,
+                                           const bool columns)
+{
+    std::vector<Orbital> result(count);
+    for (int i = 0; i < count; ++i)
+    {
+        const int global = columns ? pv.icglb(i) : pv.irglb(i);
+        Orbital& item = result[i];
+        std::tie(item.atom, item.orbital, item.spin) = get_iat_iw_is_block(ucell, global);
+        item.size = ucell.atoms[ucell.iat2it[item.atom]].nw;
+    }
+    return result;
+}
+} // namespace detail
+} // namespace RI_2D_Comm
+
 template<typename Tdata, typename Tmatrix>
 auto RI_2D_Comm::split_m2D_ktoR(const UnitCell& ucell,
                                 const K_Vectors & kv,
@@ -165,6 +243,12 @@ auto RI_2D_Comm::split_m2D_ktoR_k(const UnitCell& ucell,
     const double SPIN_multiple = std::map<int, double>{ {1,0.5}, {2,1}, {4,1} }.at(nspin);							// why?
 
     std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> mRs_a2D(nspin);
+    const bool column_major = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver);
+    const std::vector<detail::Orbital> outer = detail::local_orbitals(ucell, pv, pv.ncloc(), column_major);
+    const std::vector<detail::Orbital> inner = detail::local_orbitals(ucell, pv, pv.nrloc(), !column_major);
+    const std::vector<TC> cells = RI_Util::get_Born_von_Karmen_cells(period);
+    const size_t elements = outer.size() * inner.size();
+    const size_t batch = std::min<size_t>(32, std::max<size_t>(1, 524288 / std::max<size_t>(elements, 1)));
     #ifdef _OPENMP
     #pragma omp parallel
     #endif
@@ -173,76 +257,72 @@ auto RI_2D_Comm::split_m2D_ktoR_k(const UnitCell& ucell,
         for (int is_k = 0; is_k < nspin_k.at(nspin); ++is_k)
         {
             const std::vector<int> ik_list = RI_2D_Comm::get_ik_list(kv, is_k);
-            const auto cells = RI_Util::get_Born_von_Karmen_cells(period);
-            #pragma omp for schedule(dynamic)
-            for (size_t icell = 0; icell < cells.size(); ++icell)
+            using Scalar = typename Tmatrix::value_type;
+            using Block = RI_2D_Comm::detail::KBlock<Scalar>;
+            std::vector<Block> paired;
+            std::vector<Block> full;
+            int ik_full = is_k * kv.get_nkstot_nospin();
+            for (const int ik : ik_list)
             {
-                const TC& cell = cells[icell];
-                RI::Tensor<Tdata> mR_2D;
-                int ik_full = 0;
-                for (const int ik : ik_list)
+                if (spgsym)
                 {
-                    auto set_mR_2D = [&mR_2D](auto&& mk_frac)
+                    for (const std::pair<const int, ModuleBase::Vector3<double>>& member : kv.kstars[ik % ik_list.size()])
                     {
-                        if (mR_2D.empty())
-                            { mR_2D = RI::Global_Func::convert<Tdata>(mk_frac); }
-                        else
-                            { mR_2D = mR_2D + RI::Global_Func::convert<Tdata>(mk_frac); }
-                    };
-                    using Tdata_m = typename Tmatrix::value_type;
-                    if (!spgsym)
-                    {
-                        RI::Tensor<Tdata_m> mk_2D = RI_Util::Vector_to_Tensor<Tdata_m>(*mks_2D[ik], pv.ncloc(), pv.nrloc());
-                        const Tdata_m frac = SPIN_multiple
-                            * RI::Global_Func::convert<Tdata_m>(std::exp(
-                                -ModuleBase::TWO_PI * ModuleBase::IMAG_UNIT * (kv.kvec_c[ik] * (RI_Util::array3_to_Vector3(cell) * ucell.latvec))));
-                        if (static_cast<int>(std::round(SPIN_multiple * kv.wk[ik] * kv.get_nkstot_nospin())) == 2)
-                            { set_mR_2D(mk_2D * (frac * 0.5) + tensor_conj(mk_2D * (frac * 0.5))); }
-                        else
-                            { set_mR_2D(mk_2D * frac); }
+                        const ModuleBase::Vector3<double> k = member.second * ucell.G;
+                        full.push_back({mks_2D[ik_full]->data(), k});
+                        ++ik_full;
                     }
-                    else
-                    { // traverse kstar, ik means ik_ibz
-                        for (auto& isym_kvd : kv.kstars[ik % ik_list.size()])
+                    continue;
+                }
+                const Block block{mks_2D[ik]->data(), kv.kvec_c[ik]};
+                const long multiplicity = std::lround(SPIN_multiple * kv.wk[ik] * kv.get_nkstot_nospin());
+                if (multiplicity == 2)
+                {
+                    paired.push_back(block);
+                }
+                else
+                {
+                    full.push_back(block);
+                }
+            }
+            #pragma omp for schedule(dynamic)
+            for (size_t begin = 0; begin < cells.size(); begin += batch)
+            {
+                const size_t rows = std::min(batch, cells.size() - begin);
+                std::vector<ModuleBase::Vector3<double>> positions(rows);
+                for (size_t ir = 0; ir < rows; ++ir)
+                {
+                    positions[ir] = RI_Util::array3_to_Vector3(cells[begin + ir]) * ucell.latvec;
+                }
+                std::vector<Scalar> values(rows * elements);
+                RI_2D_Comm::detail::transform_cells(paired, positions, elements, SPIN_multiple, values);
+                if (!paired.empty())
+                {
+                    for (Scalar& value : values)
+                    {
+                        value = std::real(value);
+                    }
+                }
+                RI_2D_Comm::detail::transform_cells(full, positions, elements, SPIN_multiple, values);
+                for (size_t ir = 0; ir < rows; ++ir)
+                {
+                    const TC& cell = cells[begin + ir];
+                    size_t index = ir * elements;
+                    for (const detail::Orbital& a : outer)
+                    {
+                        for (const detail::Orbital& b : inner)
                         {
-                            RI::Tensor<Tdata_m> mk_2D = RI_Util::Vector_to_Tensor<Tdata_m>(
-                                *mks_2D[ik_full + is_k * kv.get_nkstot_nospin()], pv.ncloc(), pv.nrloc());
-                            const Tdata_m frac = SPIN_multiple
-                                * RI::Global_Func::convert<Tdata_m>(std::exp(
-                                    -ModuleBase::TWO_PI * ModuleBase::IMAG_UNIT * ((isym_kvd.second * ucell.G) * (RI_Util::array3_to_Vector3(cell) * ucell.latvec))));
-                            set_mR_2D(mk_2D * frac);
-                            ++ik_full;
+                            const int spin = get_is_block(is_k, a.spin, b.spin);
+                            RI::Tensor<Tdata>& matrix = mRs_a2D_thread[spin][a.atom][{b.atom, cell}];
+                            if (matrix.empty())
+                            {
+                                matrix = RI::Tensor<Tdata>({a.size, b.size});
+                            }
+                            matrix(a.orbital, b.orbital) = RI::Global_Func::convert<Tdata>(values[index]);
+                            ++index;
                         }
                     }
-                } // end for ik
-                for(int iwt0_2D=0; iwt0_2D!=mR_2D.shape[0]; ++iwt0_2D)
-                {
-                    const int iwt0 =ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
-                        ? pv.icglb(iwt0_2D)
-                        : pv.irglb(iwt0_2D);
-                    int iat0, iw0_b, is0_b;
-                    std::tie(iat0,iw0_b,is0_b) = RI_2D_Comm::get_iat_iw_is_block(ucell,iwt0);
-                    const int it0 = ucell.iat2it[iat0];
-                    for(int iwt1_2D=0; iwt1_2D!=mR_2D.shape[1]; ++iwt1_2D)
-                    {
-                        const int iwt1 =ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
-                            ? pv.irglb(iwt1_2D)
-                            : pv.icglb(iwt1_2D);
-                        int iat1, iw1_b, is1_b;
-                        std::tie(iat1,iw1_b,is1_b) = RI_2D_Comm::get_iat_iw_is_block(ucell,iwt1);
-                        const int it1 = ucell.iat2it[iat1];
-
-                        const int is_b = RI_2D_Comm::get_is_block(is_k, is0_b, is1_b);
-                        RI::Tensor<Tdata>& mR_a2D = mRs_a2D_thread[is_b][iat0][{iat1, cell}];
-                        if (mR_a2D.empty())
-                        {
-                            mR_a2D = RI::Tensor<Tdata>(
-                                {static_cast<size_t>(ucell.atoms[it0].nw),
-                                 static_cast<size_t>(ucell.atoms[it1].nw)});
-                        }
-                        mR_a2D(iw0_b, iw1_b) = mR_2D(iwt0_2D, iwt1_2D);
-                    } // for iwt1_2D
-                } // end for iwt0_2D
+                }
             } // end for icell
         } // end for is_k
 

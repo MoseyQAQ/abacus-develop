@@ -524,34 +524,53 @@ LRI_CV_Tools::cal_dMRs(
     const UnitCell &ucell,
     const std::array<std::map<TA,std::map<std::pair<TA,TC>,RI::Tensor<Tdata>>>,3> &dMs)
 {
-    auto get_R_delta = [&](const TA &iat0, const std::pair<TA,TC> &A1) -> std::array<Tdata,3>
-    {
-        const TA iat1 = A1.first;
-        const TC &cell1 = A1.second;
-        const int it0 = ucell.iat2it[iat0];
-        const int ia0 = ucell.iat2ia[iat0];
-        const int it1 = ucell.iat2it[iat1];
-        const int ia1 = ucell.iat2ia[iat1];
-        const ModuleBase::Vector3<double> tau0 = ucell.atoms[it0].tau[ia0];
-        const ModuleBase::Vector3<double> tau1 = ucell.atoms[it1].tau[ia1];
-        const Abfs::Vector3_Order<double> R_delta = -tau0+tau1+(RI_Util::array3_to_Vector3(cell1)*ucell.latvec);
-        return std::array<Tdata,3>{R_delta.x, R_delta.y, R_delta.z};
-    };
     constexpr int Npos = 3;
     std::array<std::array<std::map<TA,std::map<std::pair<TA,TC>,RI::Tensor<Tdata>>>,Npos>,Npos> dMRs;
-    for(int ipos0=0; ipos0<Npos; ++ipos0)
+    using Key = std::pair<TA, TC>;
+    using Tensor = RI::Tensor<Tdata>;
+    using Row = std::map<Key, Tensor>;
+    // LibRI 只读取这些张量。相同系数共享存储，零分量也保留原始形状和键，
+    // 避免在周期折叠和阈值筛选之前改变块的集合。
+    std::map<size_t, Tensor> zeros;
+    for (int axis = 0; axis < Npos; ++axis)
     {
-        for(int ipos1=0; ipos1<Npos; ++ipos1)
+        for (const std::pair<const TA, Row>& row : dMs[axis])
         {
-            for(const auto &dMs_A : dMs[ipos0])
+            for (const std::pair<const Key, Tensor>& block : row.second)
             {
-                const TA iat0 = dMs_A.first;
-                for(const auto &dMs_B : dMs_A.second)
+                const Tensor& dm = block.second;
+                const TA i = row.first;
+                const TA j = block.first.first;
+                const ModuleBase::Vector3<double>& tau_i = ucell.atoms[ucell.iat2it[i]].tau[ucell.iat2ia[i]];
+                const ModuleBase::Vector3<double>& tau_j = ucell.atoms[ucell.iat2it[j]].tau[ucell.iat2ia[j]];
+                const ModuleBase::Vector3<double> r
+                    = -tau_i + tau_j + RI_Util::array3_to_Vector3(block.first.second) * ucell.latvec;
+                const std::array<Tdata, 3> delta = {r.x, r.y, r.z};
+                for (int dir = 0; dir < Npos; ++dir)
                 {
-                    const std::pair<TA,TC> A1 = dMs_B.first;
-                    const RI::Tensor<Tdata> &dM = dMs_B.second;
-                    const std::array<Tdata,3> R_delta = get_R_delta(iat0, A1);
-                    dMRs[ipos0][ipos1][iat0][A1] = dM * R_delta[ipos1];
+                    Tensor& dst = dMRs[axis][dir][row.first][block.first];
+                    if (delta[dir] == Tdata(0))
+                    {
+                        Tensor& zero = zeros[dm.shape.get_shape_all()];
+                        if (zero.empty())
+                        {
+                            zero = Tensor(dm.shape);
+                        }
+                        dst = zero.reshape(dm.shape);
+                        continue;
+                    }
+                    for (int previous = 0; previous < dir; ++previous)
+                    {
+                        if (delta[dir] == delta[previous])
+                        {
+                            dst = dMRs[axis][previous].at(row.first).at(block.first);
+                            break;
+                        }
+                    }
+                    if (dst.empty())
+                    {
+                        dst = dm * delta[dir];
+                    }
                 }
             }
         }

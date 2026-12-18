@@ -1,0 +1,150 @@
+// 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
+// 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
+#include <RI/physics/Exx.h>
+#include "source_lcao/module_ri/ri_2d_comm.h"
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+
+using Scalar = std::complex<double>;
+using Tensor = RI::Tensor<Scalar>;
+using Exchange = RI::Exx<int, int, 3, Scalar>;
+using Map = std::map<int, std::map<Exchange::TAC, Tensor>>;
+
+void check(bool real_geometry, bool real_density)
+{
+    Exchange exx;
+    const std::map<int, Exchange::Tatom_pos> atoms{{0,{0,0,0}}, {1,{0.2,0.4,0.3}}};
+    const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+    exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<double> sample(-0.3,0.3);
+    const std::array<size_t,2> basis{2,3};
+    const std::array<size_t,2> aux{4,2};
+    const auto generate = [&](char kind, int shift) {
+        Map map;
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+                for (int r = -1; r <= 1; ++r)
+                {
+                    const int tag = (r + 2*i + j + shift + 3) % 4;
+                    if (kind != 'D' && tag == 0) continue;
+                    Tensor t;
+                    if (kind == 'C') t = Tensor({aux[i],basis[i],basis[j]});
+                    if (kind == 'V') t = Tensor({aux[i],aux[j]});
+                    if (kind == 'D') t = Tensor({basis[i],basis[j]});
+                    const bool real = kind == 'D' ? real_density : real_geometry;
+                    for (size_t n = 0; n < t.data->size(); ++n)
+                    {
+                        const double re = sample(rng);
+                        const double im = real ? 0 : sample(rng);
+                        t.ptr()[n] = Scalar(re,im) * (tag == 0 ? 0.01 : 1.0);
+                    }
+                    map[i][{j,{r,0,0}}] = t;
+                }
+        return map;
+    };
+    exx.set_Cs(generate('C',0),0);
+    exx.set_Vs(generate('V',1),0);
+    exx.set_Ds(generate('D',2),0.01);
+    std::array<Map,3> dc, dv;
+    std::array<std::array<Map,3>,3> dcr, dvr;
+    for (int a = 0; a < 3; ++a)
+    {
+        dc[a] = generate('C',a+1);
+        dv[a] = generate('V',a);
+        for (int b = 0; b < 3; ++b)
+        {
+            dcr[a][b] = generate('C',a+b);
+            dvr[a][b] = generate('V',2*a+b);
+        }
+    }
+    exx.set_dCs(dc,0);
+    exx.set_dVs(dv,0);
+    exx.set_dCRs(dcr,0);
+    exx.set_dVRs(dvr,0);
+    const auto evaluate = [&](RI::LRI_Cal_Mode mode) {
+        exx.lri.cal_mode = mode;
+        exx.cal_Hs();
+        exx.cal_force();
+        exx.cal_stress();
+        std::vector<Scalar> values{exx.energy};
+        for (const auto& row : exx.Hs)
+            for (const auto& pair : row.second)
+                values.insert(values.end(),pair.second.ptr(),pair.second.ptr()+pair.second.data->size());
+        for (int a = 0; a < 3; ++a)
+        {
+            for (int i = 0; i < 2; ++i) values.push_back(exx.force[a].at(i));
+            for (int b = 0; b < 3; ++b) values.push_back(exx.stress(a,b));
+        }
+        return values;
+    };
+    const auto cpu = evaluate(RI::LRI_Cal_Mode::CPU);
+    const auto gpu = evaluate(RI::LRI_Cal_Mode::GPU);
+    if (cpu.size() != gpu.size()) throw std::runtime_error("EXX block count mismatch");
+    double error = 0;
+    for (size_t n = 0; n < cpu.size(); ++n)
+    {
+        const double diff = std::abs(cpu[n] - gpu[n]);
+        if (!std::isfinite(diff)) throw std::runtime_error("Nonfinite EXX value");
+        error = std::max(error,diff);
+    }
+    std::cout << "real_geometry=" << real_geometry << " real_density=" << real_density
+              << " entries=" << cpu.size() << " max_error=" << error << std::endl;
+    if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
+}
+
+// 覆盖多个 k 面板、BLAS 步长、尾块和非零初值。
+void check_transform(size_t elements, int nk, int rows)
+{
+    using Vector = ModuleBase::Vector3<double>;
+    using Block = RI_2D_Comm::detail::KBlock<Scalar>;
+    std::vector<Scalar> input(elements * nk);
+    std::vector<Block> blocks;
+    std::vector<Vector> positions;
+    for (size_t n = 0; n < input.size(); ++n)
+        input[n] = Scalar(0.03 * (n % 7), -0.02 * (n % 11));
+    for (int k = 0; k < nk; ++k)
+        blocks.push_back({input.data() + elements*k, Vector(0.07*k, -0.013*k, 0.11)});
+    for (int row = 0; row < rows; ++row)
+        positions.emplace_back(row - 0.5, 0.01*row, 0.5);
+
+    const Scalar seed(0.314,0.2);
+    std::vector<Scalar> result(elements * rows, seed);
+    RI_2D_Comm::detail::transform_cells(blocks, positions, elements, 0.5, result);
+    double error = 0;
+    for (int row = 0; row < rows; ++row)
+    {
+        std::vector<Scalar> ref(elements, seed);
+        for (const Block& block : blocks)
+        {
+            const Scalar phase = 0.5 * std::exp(Scalar(0,-ModuleBase::TWO_PI * (block.k * positions[row])));
+            for (size_t i = 0; i < elements; ++i)
+                ref[i] += block.matrix[i] * phase;
+        }
+        for (size_t i = 0; i < elements; ++i)
+        {
+            const double diff = std::abs(ref[i] - result[row*elements+i]);
+            if (!std::isfinite(diff)) throw std::runtime_error("Nonfinite Fourier value");
+            error = std::max(error, diff);
+        }
+    }
+    std::cout << "elements=" << elements << " nk=" << nk << " rows=" << rows
+              << " max_error=" << error << std::endl;
+    if (error > 1e-11) throw std::runtime_error("Fourier mismatch");
+}
+
+int main(int argc, char** argv)
+{
+    int supplied = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
+    check_transform(17, 131, 11);
+    check_transform(262149, 3, 1);
+    check(true, true);
+    check(true, false);
+    check(false, false);
+    MPI_Finalize();
+}

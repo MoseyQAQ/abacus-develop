@@ -1,0 +1,22 @@
+INPUT_PARAMETERS
+suffix hse
+pseudo_dir ../../../pp_orb/apns-pseudopotentials-v1
+orbital_dir ../../../pp_orb/apns-orbitals-efficiency-v1
+basis_type lcao
+device gpu
+kspacing 0.1
+symmetry 0
+
+smearing_method gauss
+smearing_sigma 0.003
+mixing_type pulay
+mixing_beta 0.6
+
+dft_functional hse
+exx_separate_loop 0
+exx_v_threshold 1e-4
+device_exx gpu
+device_xc gpu
+
+cal_force 1
+cal_stress 1

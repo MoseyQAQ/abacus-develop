@@ -332,7 +332,18 @@ void Exx_LRI_Interface<T, Tdata>::exx_beforescf(
                 use_gpu);
         }
 
-        this->cal_exx_ions(ucell,PARAM.inp.out_ri_cv);
+        const Input_para& input = PARAM.inp;
+        this->cal_exx_ions(ucell, input.out_ri_cv);
+
+        // 单次 SCF 后续只读 LibRI 的积分块。同步清除参数缓存，保证再次进入
+        // exx_beforescf 时重建径向表。保留重启、后处理和多离子步的原有生命周期。
+        if (input.calculation == "scf" && input.esolver_type == "ksdft" && input.device_exx == "gpu"
+            && input.init_chg == "atomic" && !input.rpa && !input.out_ri_cv
+            && RI::MPI_Wrapper::mpi_get_size(this->exx_ptr->mpi_comm) == 1)
+        {
+            this->exx_ptr->exx_objs.clear();
+            this->exx_ptr->coulomb_settings.clear();
+        }
     }
 
     // set initial parameter for mix_DMk_2D

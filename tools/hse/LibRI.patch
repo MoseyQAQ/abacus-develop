@@ -1,0 +1,961 @@
+--- a/include/RI/ri/LRI-cal_loop3_GPU.hpp
++++ b/include/RI/ri/LRI-cal_loop3_GPU.hpp
+@@ -22,6 +22,10 @@
+ #include "gpu/GPU_Data_Output.h"
+ #include "gpu/Dim.h"
+ 
++#ifdef __DDLA_RI
++#include "gpu/Sparse_Exx.h"
++#endif
++
+ #include <omp.h>
+ 
+ #ifdef __MKL_RI
+@@ -55,6 +59,21 @@
+ 	GPU_Backend::Context gpu_context(this->mpi_comm);
+ 	GPU_Backend::Queue &queue = gpu_context.queue();
+ 
++#ifdef __DDLA_RI
++    using Tag = Label::ab_ab;
++    const bool exchange = !labels.empty() && std::all_of(labels.begin(), labels.end(), [](Tag t) {
++        return t == Tag::a0b0_a1b1 || t == Tag::a0b0_a1b2 ||
++               t == Tag::a0b0_a2b1 || t == Tag::a0b0_a2b2;
++    });
++    if (exchange && MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
++        typeid(*this->filter_atom) == typeid(Filter_Atom<TA,TAC>) &&
++        typeid(*this->parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
++    {
++        GPU_Data::run_sparse_exx(labels, this->period, data_wrapper, Ds_a_transpose,
++                                 Ds_b_transpose, Ds_result, fac_add_Ds, queue);
++    }
++    else
++#endif
+ 	for(const Label::ab_ab &label : labels)
+ 	{
+ 		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
+--- a/include/RI/ri/gpu/Sparse_Exx.h
++++ b/include/RI/ri/gpu/Sparse_Exx.h
+@@ -0,0 +1,707 @@
++#ifndef RI_GPU_SPARSE_EXX_H
++#define RI_GPU_SPARSE_EXX_H
++
++#include <algorithm>
++#include <typeinfo>
++#include "../../global/Blas_Interface-Tensor.h"
++#include <unordered_map>
++#include "../../global/MPI_Wrapper.h"
++#include "Dim.h"
++#include "GPU_Data_Mul.h"
++#include "GPU_Data_Output.h"
++
++namespace RI {
++namespace GPU_Data {
++
++// One queue, one copy of each input tensor, regardless of how many products use it.
++// The source tensors stay alive throughout the call. Pack in bounded host chunks.
++template<class T>
++class TensorBuffer
++{
++    using Mat = Tensor<T>;
++    std::unordered_map<const T*,std::size_t> offsets;
++    std::vector<const Mat*> tensors;
++    std::size_t count = 0;
++    GPU_Backend::Queue queue;
++    T* device = nullptr;
++public:
++    explicit TensorBuffer(GPU_Backend::Queue q) : queue(q) {}
++    TensorBuffer(const TensorBuffer&) = delete;
++    TensorBuffer& operator=(const TensorBuffer&) = delete;
++    ~TensorBuffer() { GPU_Backend::free(device, queue); }
++
++    template<class Blocks>
++    void append(const Blocks& blocks)
++    {
++        for (const auto& row : blocks)
++            for (const auto& block : row.second)
++            {
++                const Mat& t = block.second;
++                if (!t.empty() && offsets.emplace(t.ptr(), count).second)
++                {
++                    tensors.push_back(&t);
++                    count += t.shape.get_shape_all();
++                }
++            }
++    }
++
++    void upload()
++    {
++        if (!count) return;
++        GPU_Backend::allocate(&device, count, queue);
++        const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
++        std::vector<T> buffer;
++        buffer.reserve(capacity);
++        std::size_t sent = 0;
++        const auto flush = [&]() {
++            if (buffer.empty()) return;
++            GPU_Backend::upload(buffer.size(), buffer.data(), device + sent, queue);
++            GPU_Backend::sync(queue);
++            sent += buffer.size();
++            buffer.clear();
++        };
++        for (const Mat* t : tensors)
++        {
++            const std::size_t n = t->shape.get_shape_all();
++            if (buffer.size() + n > capacity) flush();
++            buffer.insert(buffer.end(), t->ptr(), t->ptr() + n);
++        }
++        flush();
++    }
++
++    T* operator()(const Mat& t) const { return device + offsets.at(t.ptr()); }
++};
++
++template<class T>
++struct Pointers
++{
++    GPU_Backend::Queue queue = nullptr;
++    std::vector<T*> host;
++    T** device = nullptr;
++
++    Pointers() = default;
++    Pointers(const Pointers&) = delete;
++    Pointers& operator=(const Pointers&) = delete;
++    ~Pointers() { GPU_Backend::free(device, queue); }
++    void upload(GPU_Backend::Queue q)
++    {
++        queue = q;
++        GPU_Backend::allocate(&device, host.size(), q);
++        GPU_Backend::upload(host.size(), host.data(), device, q);
++    }
++};
++
++// A(p,i,k), V(p,q), B(q,j,l). The density connects either i or k to
++// either j or l. The two remaining orbital indices form the output block.
++// Use the same filtered tensors, centered periodic translations and DDLA
++// transposes as the generated four EXX branches. No Hermiticity assumption.
++template<class TA, class TC, class T>
++struct SparseExx
++{
++    using Key = std::pair<TA,TC>;
++    using Mat = Tensor<T>;
++    using Row = std::map<Key,Mat>;
++    using Blocks = std::map<TA,Row>;
++    using Product = Mul<TA,Key,T>;
++    using Result = Output<TA,Key,T>;
++    const TC& period;
++    GPU_Backend::Queue queue;
++    const TensorBuffer<T>& data;
++    const Blocks& left;
++    const Blocks& right;
++    const Blocks& coulomb;
++    const Blocks& density;
++    Blocks& result;
++    const T factor;
++
++    Key shifted(const Key& x, const TC& shift) const
++    {
++        using namespace Array_Operator;
++        return {x.first, (x.second + shift) % period};
++    }
++
++    Key relative(const Key& x, const Key& origin) const
++    {
++        using namespace Array_Operator;
++        return {x.first, (x.second - origin.second) % period};
++    }
++
++    // The diagonal contractions have an independent three-index intermediate
++    // for each (i,l). Split on i to bound its lifetime and device footprint.
++    void diagonal(bool first) const
++    {
++        for (const auto& row : left)
++        {
++            const TA& i = row.first;
++            const Row& vrow = Global_Func::find(coulomb, i);
++            if (vrow.empty()) continue;
++            Product m;
++            if (first) build_il(i, vrow, m);
++            else build_il_from_k(i, row.second, vrow, m);
++            if (!m.totalSize) continue;
++            Result out;
++            if (first) finish_kl(i, row.second, m, out);
++            else finish_ij(i, vrow, m, out);
++            if (out.totalSize) out.download(result, queue, factor);
++        }
++    }
++
++    void build_il(const TA& i, const Row& vrow, Product& m) const
++    {
++        Pointers<T> b, v, d;
++        Dim_mnk dim0, dim1;
++        for (const auto& ij : vrow)
++        {
++            const Key& j = ij.first;
++            const Mat& V = ij.second;
++            const Mat& D = Global_Func::find(density, i, j);
++            if (D.empty()) continue;
++            for (const auto& jl : Global_Func::find(right, j.first))
++            {
++                const Mat& B = jl.second;
++                const Key l = shifted(jl.first, j.second);
++                b.host.push_back(data(B));
++                v.host.push_back(data(V));
++                d.host.push_back(data(D));
++                m.insert_1st(i, l, {B.shape[2], V.shape[0], D.shape[0]});
++                dim0.input({B.shape[1], B.shape[2]}, V.shape[0], B.shape[0]);
++                dim1.input({B.shape[2], V.shape[0]}, D.shape[0], D.shape[1]);
++            }
++        }
++        if (!m.totalSize) return;
++        m.upload_1st(queue);
++        paired(b, v, d, dim0, dim1, m.d_data, m.h_array_1);
++    }
++
++    // Contract the free orbital pair with the other density instead of A.
++    // This gives the coefficient of dA for *all* displacement/strain axes.
++    // No screening of the second (post-processing) density is allowed.
++    template<class Consume>
++    void gradient(const Blocks& second, bool cross, Consume consume) const
++    {
++        for (const auto& row : left)
++        {
++            const TA& i = row.first;
++            Product m;
++            if (cross) build_crossed(i, row.second, true, m);
++            else build_il(i, Global_Func::find(coulomb, i), m);
++            if (!m.totalSize) continue;
++            Result out;
++            Dim_mnk dim;
++            Pointers<T> d;
++            for (const auto& ik : row.second)
++            {
++                const Row& ds = Global_Func::find(second, ik.first.first);
++                for (const auto& ix : m.ptrList.at(i))
++                {
++                    const Mat& D = Global_Func::find(ds, relative(ix.first, ik.first));
++                    if (D.empty()) continue;
++                    const Pack& M = ix.second;
++                    m.insert_2nd(M);
++                    d.host.push_back(data(D));
++                    out.insert(i, ik.first, {M.shape[1], M.shape[2], D.shape[0]});
++                    dim.input({M.shape[1], M.shape[2]}, D.shape[0], M.shape[0]);
++                }
++            }
++            if (!out.totalSize) continue;
++            d.upload(queue);
++            m.upload_2nd(queue);
++            out.upload(queue);
++            single(dim, GPU_Backend::Trans, GPU_Backend::Trans, m.d_array_2, d.device, out.d_array);
++            Blocks coeff;
++            out.download(coeff, queue, T(1));
++            for (const auto& ik : coeff.at(i))
++            {
++                if (cross) consume(i, ik.first, LRI_Cal_Aux::tensor3_transpose(ik.second));
++                else consume(i, ik.first, ik.second);
++            }
++        }
++    }
++
++    void finish_kl(const TA& i, const Row& arow, Product& m, Result& out) const
++    {
++        Pointers<T> a;
++        Dim_mnk dim;
++        for (const auto& ik : arow)
++            for (const auto& il : m.ptrList.at(i))
++            {
++                const Mat& A = ik.second;
++                const Pack& M = il.second;
++                a.host.push_back(data(A));
++                m.insert_2nd(M);
++                out.insert(ik.first.first, relative(il.first, ik.first), {A.shape[2], M.shape[0]});
++                dim.input(A.shape[2], M.shape[0], {A.shape[0], A.shape[1]});
++            }
++        if (!out.totalSize) return;
++        a.upload(queue);
++        m.upload_2nd(queue);
++        out.upload(queue);
++        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, a.device, m.d_array_2, out.d_array);
++    }
++
++    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m) const
++    {
++        // Only l reached through some V(i,j) B(j,l) can consume M(i,l).
++        std::set<Key> used;
++        for (const auto& ij : vrow)
++            for (const auto& jl : Global_Func::find(right, ij.first.first))
++                used.insert(shifted(jl.first, ij.first.second));
++        Pointers<T> d, a;
++        Dim_mnk dim;
++        for (const auto& ik : arow)
++        {
++            const Mat& A = ik.second;
++            for (const auto& kl : Global_Func::find(density, ik.first.first))
++            {
++                const Key l = shifted(kl.first, ik.first.second);
++                if (!used.count(l)) continue;
++                const Mat& D = kl.second;
++                d.host.push_back(data(D));
++                a.host.push_back(data(A));
++                m.insert_1st(i, l, {D.shape[1], A.shape[0], A.shape[1]});
++                dim.input(D.shape[1], {A.shape[0], A.shape[1]}, D.shape[0]);
++            }
++        }
++        if (!m.totalSize) return;
++        d.upload(queue);
++        a.upload(queue);
++        m.upload_1st(queue);
++        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, d.device, a.device, m.d_array_1);
++    }
++
++    // The adjoint of V has two auxiliary indices p and q. For the
++    // diagonal terms M(l,i,p) = sum_k D(k,l) A(i,p,k) is the same as
++    // in build_il_from_k. The first GEMM produces B(j,q,l)^T D(i,j)^T
++    // with layout (q,l,i); the second contracts l,i against M.
++    void diagonal_v(const TA& i, const Row& vrow, Product& m,
++                    const Blocks& other, Result& out) const
++    {
++        Pointers<T> b, d, x;
++        Dim_mnk dim0, dim1;
++        for (const auto& ij : vrow)
++        {
++            const Key& j = ij.first;
++            const Mat& D = Global_Func::find(other, i, j);
++            if (D.empty()) continue;
++            for (const auto& jl : Global_Func::find(right, j.first))
++            {
++                const Pack& M = m.find_2nd(i, shifted(jl.first, j.second));
++                if (!M.exist) continue;
++                const Mat& B = jl.second;
++                b.host.push_back(data(B));
++                d.host.push_back(data(D));
++                x.host.push_back(m.d_data + M.pos);
++                out.insert(i, j, {M.shape[2], B.shape[1]});
++                dim0.input({B.shape[1], B.shape[2]}, D.shape[0], D.shape[1]);
++                dim1.input(M.shape[2], B.shape[1], {M.shape[0], M.shape[1]});
++            }
++        }
++        if (!out.totalSize) return;
++        out.upload(queue);
++        paired(b, d, x, dim0, dim1, out.d_data, out.h_array, false);
++    }
++
++    // Crossed terms already have both required intermediates:
++    // M(j,i,p) and W(q,j,i). Only their common (j,i) pair is reduced.
++    void crossed_v(const TA& i, Product& m, Product& w, Result& out) const
++    {
++        Dim_mnk dim;
++        for (const auto& j : m.ptrList.at(i))
++        {
++            const Pack& M = j.second;
++            const Pack& W = w.find_2nd(i, j.first);
++            if (!W.exist) continue;
++            m.insert_2nd(M);
++            w.insert_2nd(W);
++            out.insert(i, j.first, {M.shape[2], W.shape[0]});
++            dim.input(M.shape[2], W.shape[0], {M.shape[0], M.shape[1]});
++        }
++        if (!out.totalSize) return;
++        m.upload_2nd(queue);
++        w.upload_2nd(queue);
++        out.upload(queue);
++        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, m.d_array_2, w.d_array_2, out.d_array);
++    }
++
++    template<class Consume>
++    void gradient_v(const SparseExx& other, bool cross, Consume consume) const
++    {
++        for (const auto& row : left)
++        {
++            const TA& i = row.first;
++            const Row& vrow = Global_Func::find(coulomb, i);
++            if (vrow.empty()) continue;
++            Product m;
++            Result out;
++            if (cross)
++            {
++                Product w;
++                cross_density(i, row.second, false, m);
++                if (!m.totalSize) continue;
++                other.cross_density(i, row.second, true, w);
++                if (!w.totalSize) continue;
++                crossed_v(i, m, w, out);
++            }
++            else
++            {
++                build_il_from_k(i, row.second, vrow, m);
++                if (!m.totalSize) continue;
++                diagonal_v(i, vrow, m, other.density, out);
++            }
++            if (!out.totalSize) continue;
++            Blocks coeff;
++            out.download(coeff, queue, T(1));
++            for (const auto& j : coeff.at(i)) consume(i, j.first, j.second);
++        }
++    }
++
++    void finish_ij(const TA& i, const Row& vrow, Product& m, Result& out) const
++    {
++        Pointers<T> v, x, b;
++        Dim_mnk dim0, dim1;
++        for (const auto& ij : vrow)
++        {
++            const Mat& V = ij.second;
++            for (const auto& jl : Global_Func::find(right, ij.first.first))
++            {
++                const Key l = shifted(jl.first, ij.first.second);
++                const Pack& M = m.find_2nd(i,l);
++                if (!M.exist) continue;
++                const Mat& B = jl.second;
++                v.host.push_back(data(V));
++                x.host.push_back(m.d_data + M.pos);
++                b.host.push_back(data(B));
++                out.insert(i, ij.first, {M.shape[1], B.shape[0]});
++                dim0.input(V.shape[1], {M.shape[0], M.shape[1]}, V.shape[0]);
++                dim1.input(M.shape[1], B.shape[0], {B.shape[1], B.shape[2]});
++            }
++        }
++        if (!out.totalSize) return;
++        out.upload(queue);
++        paired(v, x, b, dim0, dim1, out.d_data, out.h_array);
++    }
++
++    void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
++    {
++        dim.upload(queue);
++        GPU_Backend::gemmVbatched(opA, opB, dim.m.data(), dim.n.data(), dim.k.data(),
++            T(1), a, b, T(1), c, dim.m.shapes.size(), queue);
++        GPU_Backend::sync(queue);
++    }
++
++    // The first GEMMs write disjoint workspace blocks, so group equal shapes
++    // for cuBLAS. The second GEMMs may share a target: retain DDLA atomic adds.
++    void paired(Pointers<T>& a, Pointers<T>& b, Pointers<T>& c,
++                Dim_mnk& d0, Dim_mnk& d1, T* dest, const std::vector<Pack>& blocks,
++                bool tmp_left = true) const
++    {
++        using Shape = std::array<int,3>;
++        std::map<Shape, std::vector<std::size_t>> groups;
++        std::size_t capacity = 0;
++        for (std::size_t s = 0; s < a.host.size(); ++s)
++        {
++            const Shape shape = {d0.m.shapes[s], d0.n.shapes[s], d0.k.shapes[s]};
++            groups[shape].push_back(s);
++            const std::size_t size = std::size_t(shape[0]) * shape[1];
++            capacity = std::max(capacity, size);
++        }
++        const std::size_t limit = std::max(capacity, (384ul << 20) / sizeof(T));
++        for (const auto& group : groups)
++        {
++            const std::size_t size = std::size_t(group.first[0]) * group.first[1];
++            capacity = std::max(capacity, size * std::min(group.second.size(), limit / size));
++        }
++        // Mul owns the device allocation, including on exceptional exits.
++        Product workspace;
++        workspace.queue_ = queue;
++        GPU_Backend::allocate(&workspace.d_data, capacity, queue);
++        Pointers<T> lhs, rhs, mid, last;
++        Dim_mnk reduce;
++        Pointers<T> out;
++        for (const auto& group : groups)
++        {
++            const std::size_t size = std::size_t(group.first[0]) * group.first[1];
++            std::size_t slot = 0;
++            for (const std::size_t s : group.second)
++            {
++                lhs.host.push_back(a.host[s]);
++                rhs.host.push_back(b.host[s]);
++                mid.host.push_back(workspace.d_data + size * slot);
++                last.host.push_back(c.host[s]);
++                reduce.input(d1.m.shapes[s], d1.n.shapes[s], d1.k.shapes[s]);
++                out.host.push_back(dest + blocks[s].pos);
++                slot = (slot + 1) % (capacity / size);
++            }
++        }
++        lhs.upload(queue);
++        rhs.upload(queue);
++        mid.upload(queue);
++        last.upload(queue);
++        reduce.upload(queue);
++        out.upload(queue);
++        std::size_t offset = 0;
++        for (const auto& group : groups)
++        {
++            const int m = group.first[0];
++            const int n = group.first[1];
++            const int k = group.first[2];
++            const std::size_t step = capacity / (std::size_t(m) * n);
++            const std::size_t end = offset + group.second.size();
++            while (offset < end)
++            {
++                const int count = std::min(step, end - offset);
++                ddla::gemmBatched<T>(queue, 'T', 'T', n, m, k, T(1),
++                    rhs.device + offset, k, lhs.device + offset, m, T(0),
++                    mid.device + offset, n, count);
++                GPU_Backend::gemmVbatched(GPU_Backend::Trans, GPU_Backend::Trans,
++                    reduce.m.data()+offset, reduce.n.data()+offset, reduce.k.data()+offset,
++                    T(1), (tmp_left ? mid.device : last.device) + offset,
++                    (tmp_left ? last.device : mid.device) + offset, T(1), out.device+offset,
++                    count, queue);
++                offset += count;
++            }
++        }
++        GPU_Backend::sync(queue);
++    }
++
++    void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
++    {
++        const Row& vrow = Global_Func::find(coulomb, i);
++        Pointers<T> x, y;
++        Dim_mnk dim;
++        for (const auto& ij : vrow)
++        {
++            const Key& j = ij.first;
++            if (il)
++            {
++                for (const auto& jl : Global_Func::find(right, j.first))
++                {
++                    const Key l = shifted(jl.first, j.second);
++                    const Mat& D = Global_Func::find(density, i, l);
++                    if (D.empty()) continue;
++                    const Mat& B = jl.second;
++                    x.host.push_back(data(B));
++                    y.host.push_back(data(D));
++                    m.insert_1st(i, j, {B.shape[0], B.shape[1], D.shape[0]});
++                    dim.input({B.shape[0], B.shape[1]}, D.shape[0], B.shape[2]);
++                }
++            }
++            else
++            {
++                for (const auto& ik : arow)
++                {
++                    const Mat& D = Global_Func::find(density, ik.first.first, relative(j, ik.first));
++                    if (D.empty()) continue;
++                    const Mat& A = ik.second;
++                    x.host.push_back(data(D));
++                    y.host.push_back(data(A));
++                    m.insert_1st(i, j, {D.shape[1], A.shape[0], A.shape[1]});
++                    dim.input(D.shape[1], {A.shape[0], A.shape[1]}, D.shape[0]);
++                }
++            }
++        }
++        if (!m.totalSize) return;
++        x.upload(queue);
++        y.upload(queue);
++        m.upload_1st(queue);
++        single(dim, il ? GPU_Backend::NoTrans : GPU_Backend::Trans, GPU_Backend::Trans,
++               x.device, y.device, m.d_array_1);
++    }
++
++    // For the two crossed contractions V(i,j) acts only on M(i,j).
++    // Form this product once, before traversing neighbours k or l.
++    void build_crossed(const TA& i, const Row& arow, bool il, Product& weighted) const
++    {
++        const Row& vrow = Global_Func::find(coulomb, i);
++        Product m;
++        cross_density(i, arow, il, m);
++        if (!m.totalSize) return;
++        Pointers<T> v;
++        Dim_mnk project;
++        for (const auto& ij : m.ptrList.at(i))
++        {
++            const Pack& M = ij.second;
++            const Mat& V = vrow.at(ij.first);
++            v.host.push_back(data(V));
++            m.insert_2nd(M);
++            if (il)
++            {
++                weighted.insert_1st(i, ij.first, {M.shape[1], M.shape[2], V.shape[0]});
++                project.input({M.shape[1], M.shape[2]}, V.shape[0], V.shape[1]);
++            }
++            else
++            {
++                weighted.insert_1st(i, ij.first, {V.shape[1], M.shape[0], M.shape[1]});
++                project.input(V.shape[1], {M.shape[0], M.shape[1]}, V.shape[0]);
++            }
++        }
++        v.upload(queue);
++        m.upload_2nd(queue);
++        weighted.upload_1st(queue);
++        single(project, GPU_Backend::Trans, GPU_Backend::Trans,
++               il ? m.d_array_2 : v.device, il ? v.device : m.d_array_2, weighted.d_array_1);
++
++    }
++
++    void crossed(bool il) const
++    {
++        for (const auto& row : left)
++        {
++            const TA& i = row.first;
++            Product weighted;
++            build_crossed(i, row.second, il, weighted);
++            if (!weighted.totalSize) continue;
++            Result out;
++            Dim_mnk finish;
++            Pointers<T> c;
++            for (const auto& ij : weighted.ptrList.at(i))
++            {
++                const Key& j = ij.first;
++                const Pack& W = ij.second;
++                if (il)
++                {
++                    for (const auto& ik : row.second)
++                    {
++                        const Mat& A = ik.second;
++                        c.host.push_back(data(A));
++                        weighted.insert_2nd(W);
++                        out.insert(ik.first.first, relative(j, ik.first), {A.shape[2], W.shape[0]});
++                        finish.input(A.shape[2], W.shape[0], {A.shape[0], A.shape[1]});
++                    }
++                }
++                else
++                {
++                    for (const auto& jl : Global_Func::find(right, j.first))
++                    {
++                        const Mat& B = jl.second;
++                        c.host.push_back(data(B));
++                        weighted.insert_2nd(W);
++                        out.insert(i, shifted(jl.first, j.second), {W.shape[2], B.shape[2]});
++                        finish.input(W.shape[2], B.shape[2], {B.shape[0], B.shape[1]});
++                    }
++                }
++            }
++            if (!out.totalSize) continue;
++            c.upload(queue);
++            weighted.upload_2nd(queue);
++            out.upload(queue);
++            single(finish, GPU_Backend::Trans, il ? GPU_Backend::Trans : GPU_Backend::NoTrans,
++                   il ? c.device : weighted.d_array_2, il ? weighted.d_array_2 : c.device, out.d_array);
++            out.download(result, queue, factor);
++        }
++    }
++};
++
++// Use the real double-precision kernels only for exactly real inputs.
++// Even a single nonzero imaginary component selects the full complex path.
++template<class TA, class TC, class T>
++bool try_real_exx(const TC&, const Data_Pack_Wrapper<TA,TC,T>&,
++                   typename SparseExx<TA,TC,T>::Blocks&, T, GPU_Backend::Queue)
++{
++    return false;
++}
++
++template<class TA, class TC, class Real>
++bool try_real_exx(const TC& period, const Data_Pack_Wrapper<TA,TC,std::complex<Real>>& wrapper,
++                   typename SparseExx<TA,TC,std::complex<Real>>::Blocks& result,
++                   std::complex<Real> factor, GPU_Backend::Queue queue)
++{
++    using Complex = std::complex<Real>;
++    using Source = typename SparseExx<TA,TC,Complex>::Blocks;
++    using Engine = SparseExx<TA,TC,Real>;
++    using Blocks = typename Engine::Blocks;
++    using Block = Label::ab;
++    const auto& C = wrapper(Block::a).Ds_ab;
++    const auto& V = wrapper(Block::a0b0).Ds_ab;
++    const auto& D = wrapper(Block::a1b1).Ds_ab;
++    if (&C != &wrapper(Block::b).Ds_ab || &D != &wrapper(Block::a1b2).Ds_ab ||
++        &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
++    const auto unpack = [](const Source& input, Blocks& real) {
++        for (const auto& row : input)
++            for (const auto& item : row.second)
++            {
++                const auto& src = item.second;
++                Tensor<Real> r(src.shape);
++                for (std::size_t i = 0; i < src.data->size(); ++i)
++                {
++                    const Complex value = src.ptr()[i];
++                    if (value.imag() != 0) return false;
++                    r.ptr()[i] = value.real();
++                }
++                real[row.first][item.first] = std::move(r);
++            }
++        return true;
++    };
++    Blocks c, v, d, h;
++    if (!unpack(D,d) || !unpack(C,c) || !unpack(V,v)) return false;
++    const auto ct = LRI_Cal_Aux::cal_Ds_transpose(c);
++    TensorBuffer<Real> data(queue);
++    data.append(c);
++    data.append(ct);
++    data.append(v);
++    data.append(d);
++    data.upload();
++    const Engine first{period, queue, data, c, c, v, d, h, Real(1)};
++    const Engine mixed{period, queue, data, ct, c, v, d, h, Real(1)};
++    const Engine last{period, queue, data, ct, ct, v, d, h, Real(1)};
++    first.diagonal(true);
++    mixed.crossed(true);
++    mixed.crossed(false);
++    last.diagonal(false);
++    for (const auto& row : h)
++        for (const auto& item : row.second)
++        {
++            auto& target = result[row.first][item.first];
++            if (target.empty()) target = Tensor<Complex>(item.second.shape);
++            for (std::size_t n = 0; n < item.second.data->size(); ++n)
++                target.ptr()[n] += factor * item.second.ptr()[n];
++        }
++    return true;
++}
++
++template<class TA, class TC, class T>
++void run_sparse_exx(const std::vector<Label::ab_ab>& labels, const TC& period,
++                    const Data_Pack_Wrapper<TA,TC,T>& wrapper,
++                    const std::map<TA,std::map<std::pair<TA,TC>,Tensor<T>>>& at,
++                    const std::map<TA,std::map<std::pair<TA,TC>,Tensor<T>>>& bt,
++                    std::map<TA,std::map<std::pair<TA,TC>,Tensor<T>>>& result,
++                    T factor, GPU_Backend::Queue queue)
++{
++    using Tag = Label::ab_ab;
++    using Block = Label::ab;
++    const auto density_block = [](Tag label) {
++        if (label == Tag::a0b0_a1b1) return Block::a1b1;
++        if (label == Tag::a0b0_a1b2) return Block::a1b2;
++        if (label == Tag::a0b0_a2b1) return Block::a2b1;
++        return Block::a2b2;
++    };
++    if (labels.size() == 4 && labels[0] == Tag::a0b0_a1b1 && labels[1] == Tag::a0b0_a1b2 &&
++        labels[2] == Tag::a0b0_a2b1 && labels[3] == Tag::a0b0_a2b2 &&
++        try_real_exx(period, wrapper, result, factor, queue))
++        return;
++    TensorBuffer<T> data(queue);
++    const auto& a = wrapper(Block::a).Ds_ab;
++    const auto& b = wrapper(Block::b).Ds_ab;
++    const auto& v = wrapper(Block::a0b0).Ds_ab;
++    data.append(v);
++    for (const Tag label : labels)
++    {
++        data.append(label == Tag::a0b0_a1b1 ? a : at);
++        data.append(label == Tag::a0b0_a2b2 ? bt : b);
++        data.append(wrapper(density_block(label)).Ds_ab);
++    }
++    data.upload();
++    for (const Tag label : labels)
++    {
++        const auto& d = wrapper(density_block(label)).Ds_ab;
++        SparseExx<TA,TC,T> exx{period, queue, data, label == Tag::a0b0_a1b1 ? a : at,
++                               label == Tag::a0b0_a2b2 ? bt : b, v, d, result, factor};
++        if (label == Tag::a0b0_a1b1 || label == Tag::a0b0_a2b2)
++            exx.diagonal(label == Tag::a0b0_a1b1);
++        else
++            exx.crossed(label == Tag::a0b0_a1b2);
++    }
++}
++}
++}
++#endif
+--- a/include/RI/physics/Exx.hpp
++++ b/include/RI/physics/Exx.hpp
+@@ -12,6 +12,9 @@
+ #include "./symmetry/Filter_Atom_Symmetry.h"
+ 
+ #include <cassert>
++#if defined(__GPU_RI) && defined(__DDLA_RI)
++#include "Exx_Gradient.h"
++#endif
+ 
+ namespace RI
+ {
+@@ -297,6 +300,16 @@
+ 	assert(this->flag_finish.Ds);
+ 	assert(this->flag_finish.dCs);
+ 	assert(this->flag_finish.dVs);
++#if defined(__GPU_RI) && defined(__DDLA_RI)
++    if (!this->flag_save_result.dHs && this->lri.cal_mode == LRI_Cal_Mode::GPU &&
++        MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
++        typeid(*this->lri.filter_atom) == typeid(Filter_Atom<TA,TAC>) &&
++        typeid(*this->lri.parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
++    {
++        GPU_Data::ExxGradient<TA,Tcell,Ndim,Tdata>{*this,save_names_suffix,false}.run();
++        return;
++    }
++#endif
+ 
+ 	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
+ 		this->lri.data_ab_name[label] = "Ds_"+save_names_suffix[2];
+@@ -401,6 +414,16 @@
+ 	assert(this->flag_finish.Ds);
+ 	assert(this->flag_finish.dCRs);
+ 	assert(this->flag_finish.dVRs);
++#if defined(__GPU_RI) && defined(__DDLA_RI)
++    if (!this->flag_save_result.dHRs && this->lri.cal_mode == LRI_Cal_Mode::GPU &&
++        MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
++        typeid(*this->lri.filter_atom) == typeid(Filter_Atom<TA,TAC>) &&
++        typeid(*this->lri.parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
++    {
++        GPU_Data::ExxGradient<TA,Tcell,Ndim,Tdata>{*this,save_names_suffix,true}.run();
++        return;
++    }
++#endif
+ 
+ 	this->stress = Tensor<Tdata>({Npos, Npos});
+ 
+--- a/include/RI/physics/Exx_Gradient.h
++++ b/include/RI/physics/Exx_Gradient.h
+@@ -0,0 +1,167 @@
++#pragma once
++
++#include "../ri/gpu/Sparse_Exx.h"
++
++namespace RI {
++namespace GPU_Data {
++
++// Single-rank contractions for derivatives of the EXX energy. The caller
++// falls back to the full derivative Hamiltonians when they must be saved.
++template<class TA, class Cell, std::size_t N, class T>
++struct ExxGradient
++{
++    using Engine = SparseExx<TA,std::array<Cell,N>,T>;
++    using Key = typename Engine::Key;
++    using Blocks = typename Engine::Blocks;
++    using Mat = Tensor<T>;
++    using Tag = Label::ab_ab;
++    using Block = Label::ab;
++
++    Exx<TA,Cell,N,T>& exx;
++    const std::array<std::string,5>& names;
++    const bool stress;
++
++    const Blocks& blocks(const std::string& name) const
++    {
++        return exx.lri.data_pool.at(name).Ds_ab;
++    }
++
++    // Reverse the two centres, including the periodic displacement. Do not
++    // assume that the density or screened Coulomb blocks are Hermitian.
++    Blocks orient(const Blocks& src, bool reverse, bool conjugate) const
++    {
++        using namespace Array_Operator;
++        Blocks dst;
++        for (const auto& row : src)
++            for (const auto& item : row.second)
++            {
++                const Mat& t = item.second;
++                if (reverse)
++                {
++                    const Key key{row.first, (-item.first.second) % exx.period};
++                    Mat reversed = t.transpose();
++                    if (conjugate) reversed = reversed.conjugate();
++                    dst[item.first.first][key] = std::move(reversed);
++                }
++                else dst[row.first][item.first] = conjugate ? t.conjugate() : t;
++            }
++        return dst;
++    }
++
++    // Differentiate C on the left, then swap both ends to differentiate C
++    // on the right. X is filtered, Y is the conjugated post-processing D.
++    // Diagonal: X_ij Y_kl or Y_ij X_kl. Cross: X_il Y_kj or Y_il X_kj.
++    void coefficients(bool reverse, const std::vector<const Blocks*>& derivatives,
++                      const Blocks& support) const
++    {
++        const auto& C = blocks("Cs_"+names[0]);
++        const Blocks V = orient(blocks("Vs_"+names[1]), reverse, false);
++        const Blocks X = orient(blocks("Ds_"+names[2]), reverse, false);
++        const Blocks Y = orient(exx.post_2D.saves.at("Ds_"+names[2]), reverse, true);
++        GPU_Backend::Context context(exx.mpi_comm);
++        const auto queue = context.queue();
++        TensorBuffer<T> data(queue);
++        data.append(C);
++        data.append(V);
++        data.append(X);
++        data.append(Y);
++        data.upload();
++        Blocks unused;
++        const Engine x{exx.period, queue, data, support, C, V, X, unused, T(1)};
++        const Engine y{exx.period, queue, data, support, C, V, Y, unused, T(1)};
++        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center) {
++            for (std::size_t n = 0; n < derivatives.size(); ++n)
++            {
++                const Mat& dc = Global_Func::find(*derivatives[n], i, k);
++                if (dc.empty()) continue;
++                const T value = Blas_Interface::dotu(g, dc);
++                if (stress) exx.stress(n / N, n % N) += value;
++                else if (on_center) exx.force[n][i] += value;
++                else exx.force[n][k.first] -= value;
++            }
++        };
++        const auto neighbour = [&](const TA& i, const Key& k, const Mat& g) { apply(i,k,g,false); };
++        const auto center = [&](const TA& i, const Key& k, const Mat& g) { apply(i,k,g,true); };
++        x.gradient(Y, false, neighbour);
++        if (!stress) y.gradient(X, false, center);
++        if (!stress || reverse) x.gradient(Y, true, neighbour);
++        if (!stress || !reverse) y.gradient(X, true, center);
++    }
++
++    // Derivatives of the screened Coulomb interaction have support
++    // independent of V itself. Accumulate with the original centre signs.
++    void coulomb(const std::vector<const Blocks*>& derivatives, const Blocks& support) const
++    {
++        const auto& C = blocks("Cs_"+names[0]);
++        const auto Ct = LRI_Cal_Aux::cal_Ds_transpose(C);
++        const auto& X = blocks("Ds_"+names[2]);
++        const Blocks Y = orient(exx.post_2D.saves.at("Ds_"+names[2]), false, true);
++        GPU_Backend::Context context(exx.mpi_comm);
++        const auto queue = context.queue();
++        TensorBuffer<T> data(queue);
++        data.append(C);
++        data.append(Ct);
++        data.append(X);
++        data.append(Y);
++        data.upload();
++        Blocks unused;
++        const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, T(1)};
++        const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, T(1)};
++        const Engine xb{exx.period, queue, data, Ct, C, support, X, unused, T(1)};
++        const Engine yb{exx.period, queue, data, Ct, C, support, Y, unused, T(1)};
++        const auto accumulate = [&](const TA& i, const Key& j, const Mat& g, bool left, bool right) {
++            for (std::size_t n = 0; n < derivatives.size(); ++n)
++            {
++                const Mat& dv = Global_Func::find(*derivatives[n], i, j);
++                if (dv.empty()) continue;
++                const T value = Blas_Interface::dotu(g, dv);
++                if (stress) exx.stress(n/N,n%N) += value;
++                else
++                {
++                    if (left) exx.force[n][i] += value;
++                    if (right) exx.force[n][j.first] -= value;
++                }
++            }
++        };
++        const auto both = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,true,true); };
++        const auto left = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,true,false); };
++        const auto right = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,false,true); };
++        if (stress) y.gradient_v(x, false, both);
++        else x.gradient_v(y, false, both);
++        xb.gradient_v(yb, true, left);
++        if (!stress) yb.gradient_v(xb, true, right);
++    }
++
++    void run() const
++    {
++        if (stress)
++        {
++            exx.stress = Mat({N,N});
++            for (auto& h : exx.dHRs) for (auto& axis : h) axis.clear();
++        }
++        else
++        {
++            for (auto& f : exx.force) f.clear();
++            for (auto& h : exx.dHs) for (auto& side : h) side.clear();
++        }
++
++        std::vector<const Blocks*> dc, dv;
++        Blocks c_support, v_support;
++        for (std::size_t n = 0; n < (stress ? N*N : N); ++n)
++        {
++            const std::string axis = stress ? std::to_string(n/N)+"_"+std::to_string(n%N)+"_"
++                                            : std::to_string(n)+"_";
++            dc.push_back(&blocks((stress ? "dCRs_" : "dCs_")+axis+names[3]));
++            dv.push_back(&blocks((stress ? "dVRs_" : "dVs_")+axis+names[4]));
++            for (const auto& row : *dc.back())
++                c_support[row.first].insert(row.second.begin(), row.second.end());
++            for (const auto& row : *dv.back())
++                v_support[row.first].insert(row.second.begin(), row.second.end());
++        }
++        coefficients(false, dc, c_support);
++        coefficients(true, dc, c_support);
++        coulomb(dv, v_support);
++    }
++};
++}
++}

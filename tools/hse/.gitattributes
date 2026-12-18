@@ -1,0 +1,2 @@
+# Unified diff context includes a space before each blank or tab-indented source line.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

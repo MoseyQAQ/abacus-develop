@@ -1,0 +1,33 @@
+#!/bin/bash
+#SBATCH --job-name=hse06
+#SBATCH --partition=4V100,16V100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gpus-per-node=1
+#SBATCH --qos=rush-1o2gpu
+
+set -eo pipefail
+export PATH=/usr/bin:/bin LD_LIBRARY_PATH='' LD_PRELOAD=''
+source /etc/profile.d/lmod.sh
+module purge
+module load abacus/3.11.0-beta15-auto
+source /opt/sai/runtime/mps_mapping.d/${SLURM_JOB_PARTITION}.bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export OMP_PLACES=cores OMP_PROC_BIND=close OMP_DYNAMIC=FALSE
+export SLURM_EXPORT_ENV=ALL
+export OMPI_MCA_plm_slurm_args=--external-launcher PRTE_MCA_plm_slurm_args=--external-launcher
+set -u
+
+exe=${1:-$(command -v abacus)}
+hostname
+echo "$exe"
+"$exe" --version
+nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used --format=csv
+nvidia-smi --query-compute-apps=timestamp,gpu_uuid,pid,process_name,used_memory --format=csv -lms 100 > memory.csv &
+monitor=$!
+status=0
+mpirun -np 1 --map-by "$MAP_OPT" --bind-to core /usr/bin/time -f 'wall_s=%e max_rss_kb=%M exitcode=%x' "$exe" > abacus.log 2>&1 || status=$?
+kill "$monitor" || true
+wait "$monitor" || true
+tail -15 abacus.log
+exit "$status"
