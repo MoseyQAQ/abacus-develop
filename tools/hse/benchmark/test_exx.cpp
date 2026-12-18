@@ -559,8 +559,11 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
     exx.set_dVs(dv,0);
     exx.set_dCRs(dcr,0);
     exx.set_dVRs(dvr,0);
-    const auto evaluate = [&](RI::LRI_Cal_Mode mode, bool joint)
+    using Values = std::vector<Scalar>;
+    const auto channel = [&](RI::LRI_Cal_Mode mode, bool joint, const std::string& suffix,
+                             bool paired, bool real_input) -> Values
     {
+        const std::array<std::string, 5> names{"","",suffix,"",""};
         exx.lri.cal_mode = mode;
         // 仅在 H 收缩时让进程 1 持有未扰动的副本。被扰动行由进程 0 负责。
         const bool gpu_mode = mode == RI::LRI_Cal_Mode::GPU;
@@ -568,21 +571,20 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         const bool clean_copy = gpu_mode && rank == 1 && pair == PairCase::one_sided;
         const double saved = clean_copy ? real_v.at(0).at(perturbed).ptr()[0] : 0;
         if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved - 0.05;
-        exx.cal_Hs();
+        exx.cal_Hs({"","",suffix});
         if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved;
-        if (gpu_mode && RI::GPU_Data::used_cross_pair() != (pair == PairCase::symmetric))
+        if (gpu_mode && RI::GPU_Data::used_cross_pair() != paired)
             throw std::runtime_error("Unexpected EXX crossed path");
         if (joint)
         {
-            const std::array<std::string, 5> names{};
             RI::GPU_Data::ExxGradient<int, int, 3, Scalar>{exx, names, true}.evaluate(true, true);
-            if (RI::GPU_Data::used_gradient_pair() != (pair == PairCase::symmetric))
+            if (RI::GPU_Data::used_gradient_pair() != paired)
                 throw std::runtime_error("Unexpected gradient orientation reuse");
         }
         else
         {
-            exx.cal_force();
-            exx.cal_stress();
+            exx.cal_force(names);
+            exx.cal_stress(names);
         }
         std::vector<Scalar> values{exx.energy};
         const bool distributed = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
@@ -594,7 +596,7 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
             Map reduced;
             if (RI::RealBlock::distribute(exx.mpi_comm,exx.Hs,reduced,2,exx.period,std::make_tuple(all,all)))
                 require_same_blocks(gathered,reduced);
-            else if (real_geometry && real_density)
+            else if (real_input)
                 throw std::runtime_error("Real H did not use block reduction");
         }
         for (const auto& row : (distributed ? gathered : exx.Hs))
@@ -618,7 +620,35 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         }
         return values;
     };
-    const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    const auto evaluate = [&](RI::LRI_Cal_Mode mode, bool joint) {
+        return channel(mode, joint, "", pair == PairCase::symmetric, real_geometry && real_density);
+    };
+    const Values cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
+
+    // 两个后缀必须共用几何，但筛前、筛后密度和结果互不覆盖。
+    enum Sample { up, down, empty, complex_down, samples };
+    std::array<Map,samples> densities;
+    std::array<Values,samples> reference;
+    if (pair == PairCase::symmetric)
+    {
+        densities[up] = d;
+        for (const auto& row : d)
+            for (const auto& block : row.second)
+            {
+                const int i = row.first;
+                const Exchange::TAC& j = block.first;
+                const bool home = i == j.first && j.second[0] == 0;
+                densities[down][i][j] = block.second * Scalar(home ? 0.001 : 0.6);
+                densities[empty][i][j] = Tensor(block.second.shape);
+                densities[complex_down][i][j] = block.second.copy();
+            }
+        densities[complex_down].at(0).at({1,{1,0,0}}).ptr()[0] += Scalar(0,0.02);
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            exx.set_Ds(densities[sample],0.01,"ref");
+            reference[sample] = channel(RI::LRI_Cal_Mode::CPU,false,"ref",false,false);
+        }
+    }
     if (ranks == 2)
     {
         // 两个进程各自持有一个中心的导数。
@@ -726,6 +756,86 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
                 if (!(std::abs(exx.stress(a,b)-stress(a,b)) <= 1e-11))
                     throw std::runtime_error("Fallback strain mismatch");
         }
+    }
+    if (pair == PairCase::symmetric)
+    {
+        double spin_error = 0;
+        const auto verify = [&](const Values& actual, Sample sample) {
+            const Values& expected = reference[sample];
+            if (actual.size() != expected.size()) throw std::runtime_error("Spin block count mismatch");
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                const double delta = std::abs(actual[i]-expected[i]);
+                if (!(delta <= 1e-11)) throw std::runtime_error("Spin EXX mismatch");
+                spin_error = std::max(spin_error,delta);
+            }
+        };
+        const auto install = [&](const std::string& suffix, Sample sample) {
+            const Map& input = densities[sample];
+            if (ranks == 1) exx.set_Ds(input,0.01,suffix);
+            else exx.set_Ds(Map{{rank,input.at(rank)}},0.01,suffix);
+            require_same_blocks(input,exx.post_2D.saves.at("Ds_"+suffix));
+        };
+        const auto run = [&](const std::string& suffix, Sample sample) {
+            const bool real = sample != complex_down;
+            const Values result = channel(RI::LRI_Cal_Mode::GPU,true,suffix,real,real);
+            verify(result,sample);
+            return result;
+        };
+        install("0",up);
+        install("1",up);
+        run("0",up);
+        run("1",up);
+        install("1",down);
+        const Values a = run("0",up);
+        const Values b = run("1",down);
+        if (exx.lri.data_pool.at("Ds_0").Ds_ab.at(0).size() ==
+            exx.lri.data_pool.at("Ds_1").Ds_ab.at(0).size())
+            throw std::runtime_error("Expected distinct spin supports");
+        install("0",down);
+        install("1",up);
+        const Values c = run("0",down);
+        const Values e = run("1",up);
+        if (a.size() != b.size()) throw std::runtime_error("Unexpected spin output shape");
+        for (size_t i = 0; i < a.size(); ++i)
+            if (!(std::abs((a[i]+b[i])-(c[i]+e[i])) <= 1e-11))
+                throw std::runtime_error("Spin swap changed total");
+        install("0",up);
+        install("1",empty);
+        run("0",up);
+        const Values zero = run("1",empty);
+        for (const Scalar& z : zero)
+            if (!(std::abs(z) <= 1e-11)) throw std::runtime_error("Nonzero empty-spin contribution");
+
+        // 只有进程 0 的第二个通道缺键或完整 D 超差。另一个通道仍须复用。
+        install("1",down);
+        auto& screened = exx.lri.data_pool.at("Ds_1").Ds_ab;
+        const Exchange::TAC key{1,{1,0,0}};
+        const Tensor saved = screened.at(0).at(key);
+        if (!rank) screened.at(0).erase(key);
+        exx.cal_Hs({"","","1"});
+        if (RI::GPU_Data::used_cross_pair()) throw std::runtime_error("Missing spin partner accepted");
+        if (!rank) screened.at(0)[key] = saved;
+        Scalar& y = exx.post_2D.saves.at("Ds_1").at(0).at(perturbed).ptr()[0];
+        const Scalar original_y = y;
+        if (!rank) y += 0.05;
+        const std::array<std::string,5> names{"","","1","",""};
+        RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,true}.evaluate(true,true);
+        if (RI::GPU_Data::used_gradient_pair()) throw std::runtime_error("Asymmetric spin Y accepted");
+        y = original_y;
+        run("0",up);
+
+        // 虚部只来自进程 0 的 ↓ 输入。复数回退会展开共享几何。
+        install("1",complex_down);
+        run("1",complex_down);
+        if (!exx.lri.data_pool.at("Cs_").real_transpose.empty())
+            throw std::runtime_error("Stale transpose after complex spin");
+        run("0",up);
+        install("1",down);
+        run("1",down);
+        verify(channel(RI::LRI_Cal_Mode::CPU,false,"1",false,true),down);
+        verify(channel(RI::LRI_Cal_Mode::CPU,false,"0",false,true),up);
+        std::cout << "spin2 rank=" << rank << " max_error=" << spin_error << std::endl;
     }
     const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
     double error = 0;
