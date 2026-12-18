@@ -517,65 +517,44 @@ std::array<RI::Tensor<Tout>, N>
 // }
 
 
-// dMRs[ipos0][ipos1] = \nabla_{ipos0} M R_{ipos1}
-template<typename TA, typename TC, typename Tdata>
-std::array<std::array<std::map<TA,std::map<std::pair<TA,TC>,RI::Tensor<Tdata>>>,3>,3>
-LRI_CV_Tools::cal_dMRs(
-    const UnitCell &ucell,
-    const std::array<std::map<TA,std::map<std::pair<TA,TC>,RI::Tensor<Tdata>>>,3> &dMs)
+// Weight each original image before periodic folding. Only one stress
+// component is materialized at a time, including for skew unit cells.
+template <typename TA, typename TC, typename Tdata>
+std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>> LRI_CV_Tools::cal_dMR(
+    const UnitCell& ucell,
+    const std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>>& dm,
+    int dir)
 {
-    constexpr int Npos = 3;
-    std::array<std::array<std::map<TA,std::map<std::pair<TA,TC>,RI::Tensor<Tdata>>>,Npos>,Npos> dMRs;
-    using Key = std::pair<TA, TC>;
     using Tensor = RI::Tensor<Tdata>;
-    using Row = std::map<Key, Tensor>;
-    // LibRI 只读取这些张量。相同系数共享存储，零分量也保留原始形状和键，
-    // 避免在周期折叠和阈值筛选之前改变块的集合。
+    std::map<TA, std::map<std::pair<TA, TC>, Tensor>> result;
     std::map<size_t, Tensor> zeros;
-    for (int axis = 0; axis < Npos; ++axis)
+    for (const auto& row : dm)
     {
-        for (const std::pair<const TA, Row>& row : dMs[axis])
+        const TA i = row.first;
+        const auto& tau_i = ucell.atoms[ucell.iat2it[i]].tau[ucell.iat2ia[i]];
+        for (const auto& block : row.second)
         {
-            for (const std::pair<const Key, Tensor>& block : row.second)
+            const TA j = block.first.first;
+            const auto& tau_j = ucell.atoms[ucell.iat2it[j]].tau[ucell.iat2ia[j]];
+            const auto r = -tau_i + tau_j + RI_Util::array3_to_Vector3(block.first.second) * ucell.latvec;
+            const std::array<Tdata, 3> delta = {r.x, r.y, r.z};
+            const Tensor& value = block.second;
+            if (delta[dir] == Tdata(0))
             {
-                const Tensor& dm = block.second;
-                const TA i = row.first;
-                const TA j = block.first.first;
-                const ModuleBase::Vector3<double>& tau_i = ucell.atoms[ucell.iat2it[i]].tau[ucell.iat2ia[i]];
-                const ModuleBase::Vector3<double>& tau_j = ucell.atoms[ucell.iat2it[j]].tau[ucell.iat2ia[j]];
-                const ModuleBase::Vector3<double> r
-                    = -tau_i + tau_j + RI_Util::array3_to_Vector3(block.first.second) * ucell.latvec;
-                const std::array<Tdata, 3> delta = {r.x, r.y, r.z};
-                for (int dir = 0; dir < Npos; ++dir)
+                Tensor& zero = zeros[value.shape.get_shape_all()];
+                if (zero.empty())
                 {
-                    Tensor& dst = dMRs[axis][dir][row.first][block.first];
-                    if (delta[dir] == Tdata(0))
-                    {
-                        Tensor& zero = zeros[dm.shape.get_shape_all()];
-                        if (zero.empty())
-                        {
-                            zero = Tensor(dm.shape);
-                        }
-                        dst = zero.reshape(dm.shape);
-                        continue;
-                    }
-                    for (int previous = 0; previous < dir; ++previous)
-                    {
-                        if (delta[dir] == delta[previous])
-                        {
-                            dst = dMRs[axis][previous].at(row.first).at(block.first);
-                            break;
-                        }
-                    }
-                    if (dst.empty())
-                    {
-                        dst = dm * delta[dir];
-                    }
+                    zero = Tensor(value.shape);
                 }
+                result[i][block.first] = zero.reshape(value.shape);
+            }
+            else
+            {
+                result[i][block.first] = value * delta[dir];
             }
         }
     }
-    return dMRs;
+    return result;
 }
 
 #endif

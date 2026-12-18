@@ -250,6 +250,72 @@ void Exx_LRI<Tdata>::init_spencer(
 }
 
 
+namespace exx_ions
+{
+// The integration box is distributed without replication. If it fits inside
+// one k-mesh period, no other rank can contribute to the same folded key.
+template<class T>
+bool unique_images(const T& box, const T& period)
+{
+    for (int d = 0; d < 3; ++d)
+    {
+        if (box[d] > period[d])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+template<class LRI, class Blocks>
+Blocks screen(const LRI& lri, const Blocks& blocks, const std::vector<RI::Label::ab>& labels, double threshold)
+{
+    using Filter = typename std::decay<decltype(lri.filter_funcs)>::type::mapped_type;
+    std::vector<Filter> filters;
+    for (const auto label : labels)
+    {
+        filters.push_back(lri.filter_funcs.at(label));
+    }
+    return RI::RI_Tools::filter(blocks, filters, threshold);
+}
+
+// Keep the raw derivative until all its stress components have been built.
+// A small force derivative may still pass the independent stress threshold.
+template<class Exx, class Blocks>
+void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gradients,
+                     const std::vector<RI::Label::ab>& labels, const std::string& name,
+                     double grad_cut, double stress_cut, bool stress, bool prefilter)
+{
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        Blocks& dm = gradients[axis];
+        const std::string suffix = std::to_string(axis) + "_";
+        const auto save = [&](const Blocks& data, double threshold, const std::string& key)
+        {
+            if (prefilter)
+            {
+                const Blocks kept = screen(exx.lri, data, labels, threshold);
+                exx.lri.set_tensors_map2(kept, labels, {{"flag_filter", false}}, key);
+            }
+            else
+            {
+                exx.lri.set_tensors_map2(data, labels, {{"threshold_filter", threshold}}, key);
+            }
+        };
+        save(dm, grad_cut, name + "s_" + suffix);
+        if (stress)
+        {
+            for (int dir = 0; dir < 3; ++dir)
+            {
+                const Blocks weighted = LRI_CV_Tools::cal_dMR(ucell, dm, dir);
+                save(weighted, stress_cut, name + "Rs_" + suffix + std::to_string(dir) + "_");
+            }
+        }
+        dm.clear();
+    }
+}
+}
+
 template<typename Tdata>
 void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                                   const bool write_cv)
@@ -357,21 +423,27 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         LRI_CV_Tools::write_Vs_abf(Vs, PARAM.globalv.global_out_dir + "Vs");
     }
+    const bool multi = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm) > 1;
+    const bool screen_v = multi && exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
+    const std::vector<RI::Label::ab> v_labels{RI::Label::ab::a0b0};
     if (!use_retained_images)
     {
-        this->exx_lri.set_Vs(std::move(Vs), this->info.V_threshold);
+        if (screen_v)
+        {
+            Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
+        }
+        this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+        Vs.clear();
     }
-
     if (cal_dCV)
     {
-        std::array<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, Ndim>
-            dVs_order = LRI_CV_Tools::change_order(std::move(dVs));
-        this->exx_lri.set_dVs(std::move(dVs_order), this->info.V_grad_threshold);
-        if(calculate_stress)
-        {
-            std::array<std::array<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,3>,3> dVRs = LRI_CV_Tools::cal_dMRs(ucell,dVs_order);
-            this->exx_lri.set_dVRs(std::move(dVRs), this->info.V_grad_R_threshold);
-        }
+        auto ordered = LRI_CV_Tools::change_order(std::move(dVs));
+        dVs.clear();
+        exx_ions::set_derivatives(this->exx_lri, ucell, ordered, v_labels, "dV",
+                                  this->info.V_grad_threshold, this->info.V_grad_R_threshold,
+                                  calculate_stress, screen_v);
+        this->exx_lri.flag_finish.dVs = true;
+        this->exx_lri.flag_finish.dVRs = calculate_stress;
     }
 
     const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>>
@@ -427,25 +499,33 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, this->hybrid_images_period_);
         this->exx_lri.set_Vs(Vs, this->info.V_threshold);
     }
-    this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold);
-
-    if (cal_dCV)
-    {
-        std::array<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, Ndim>
-            dCs_order = LRI_CV_Tools::change_order(std::move(dCs));
-        this->exx_lri.set_dCs(std::move(dCs_order), this->info.C_grad_threshold);
-        if(calculate_stress)
-        {
-            std::array<std::array<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,3>,3> dCRs = LRI_CV_Tools::cal_dMRs(ucell,dCs_order);
-            this->exx_lri.set_dCRs(std::move(dCRs), this->info.C_grad_R_threshold);
-        }
-    }
-    // Electronic, force and stress contractions use LibRI's distributed tensors.
-    // The original integral lookup caches are no longer needed for this ionic step.
-    for (std::pair<const Conv_Coulomb_Pot_K::Coulomb_Method, Exx_Obj<Tdata>>& object : this->exx_objs)
+    // C generation is the last user of the raw integral caches. LibRI keeps
+    // the retained tensors alive through shared ownership or MPI copies.
+    for (auto& object : this->exx_objs)
     {
         object.second.cv.clear_cache();
     }
+    const bool screen_c = multi && exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
+    const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
+    if (screen_c)
+    {
+        Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
+    }
+    this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+    Cs.clear();
+    if (cal_dCV)
+    {
+        auto ordered = LRI_CV_Tools::change_order(std::move(dCs));
+        dCs.clear();
+        exx_ions::set_derivatives(this->exx_lri, ucell, ordered, c_labels, "dC",
+                                  this->info.C_grad_threshold, this->info.C_grad_R_threshold,
+                                  calculate_stress, screen_c);
+        this->exx_lri.flag_finish.dCs = true;
+        this->exx_lri.flag_finish.dCRs = calculate_stress;
+    }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     ModuleBase::timer::end("Exx_LRI", "cal_exx_ions");
 }
 
