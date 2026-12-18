@@ -73,7 +73,7 @@
  
  	#ifdef __MKL_RI
  	const std::size_t mkl_threads = mkl_get_max_threads();
-@@ -55,6 +58,32 @@
+@@ -55,6 +58,33 @@
  	GPU_Backend::Context gpu_context(this->mpi_comm);
  	GPU_Backend::Queue &queue = gpu_context.queue();
  
@@ -91,6 +91,7 @@
 +        labels[0] == Tag::a0b0_a1b1 && labels[1] == Tag::a0b0_a1b2 &&
 +        labels[2] == Tag::a0b0_a2b1 && labels[3] == Tag::a0b0_a2b2 &&
 +        GPU_Data::try_real_exx(this->period, data_wrapper, Ds_result, fac_add_Ds, queue);
++    if (!real_done) data_wrapper.restore_inputs();
 +    if (!real_done)
 +#endif
 +        std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
@@ -108,7 +109,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1080 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -1072,6 +1073,15 @@
 +    return true;
 +}
 +
++// A shallow map copy keeps tensor storage shared with the ion-step pack.
++template<class Pack, class Blocks>
++bool geometry_blocks(const Pack& pack, Blocks& blocks)
++{
++    if (pack.real_blocks.empty()) return unpack_real(pack.Ds_ab,blocks);
++    blocks = pack.real_blocks;
++    return true;
++}
++
 +// Use the real double-precision kernels only for exactly real inputs.
 +// Even a single nonzero imaginary component selects the full complex path.
 +template<class TA, class TC, class T>
@@ -1091,13 +1101,16 @@
 +    using Blocks = typename Engine::Blocks;
 +    using Block = Label::ab;
 +    const auto& C = wrapper(Block::a).Ds_ab;
-+    const auto& V = wrapper(Block::a0b0).Ds_ab;
 +    const auto& D = wrapper(Block::a1b1).Ds_ab;
 +    if (&C != &wrapper(Block::b).Ds_ab || &D != &wrapper(Block::a1b2).Ds_ab ||
 +        &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
 +    Blocks c, v, d, h;
-+    if (!unpack_real(D,d) || !unpack_real(C,c) || !unpack_real(V,v)) return false;
-+    const auto ct = LRI_Cal_Aux::cal_Ds_transpose(c);
++    auto& cp = wrapper(Block::a);
++    if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
++        return false;
++    Blocks local;
++    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
++    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    using Buffer = TensorBuffer<Real>;
 +#ifdef __CUDA
 +    typename Engine::PanelSum sum(queue,period,c);
@@ -1204,8 +1217,8 @@
 +    for (std::size_t a = 0; a < Npos; ++a)
 +    {
 +        const auto axis = std::to_string(a) + "_";
-+        this->lri.data_pool.at("dCs_" + axis + save_names_suffix[3]).materialize_derivatives();
-+        this->lri.data_pool.at("dVs_" + axis + save_names_suffix[4]).materialize_derivatives();
++        this->lri.data_pool.at("dCs_" + axis + save_names_suffix[3]).materialize_blocks();
++        this->lri.data_pool.at("dVs_" + axis + save_names_suffix[4]).materialize_blocks();
 +    }
 +    ExxProgress progress("Force", 6 * Npos, MPI_Wrapper::mpi_get_rank(this->mpi_comm) == 0);
 +
@@ -1309,7 +1322,7 @@
  
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,285 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1341,8 +1354,9 @@
 +    const Blocks& X0;
 +    const Blocks& Y0;
 +
-+    // Derivatives keep the original complex representation even when the
-+    // coefficients themselves can be evaluated with real GEMMs.
++    const Blocks* transpose = nullptr;
++
++    // Complex derivatives retain the original dot product.
 +    static Tensor<T> expand(const Tensor<T>& g) { return g; }
 +    template<class R> static Tensor<T> expand(const Tensor<R>& g)
 +    {
@@ -1373,7 +1387,7 @@
 +
 +        bool get(const Pack& pack, const TA& i, const Key& j, std::size_t n, T& value)
 +        {
-+            const auto& real = Global_Func::find(pack.real_derivatives, i, j);
++            const auto& real = Global_Func::find(pack.real_blocks, i, j);
 +            const auto& weights = pack.stress_weights;
 +            if (!real.empty())
 +            {
@@ -1466,7 +1480,9 @@
 +    // independent of V itself. Accumulate with the original centre signs.
 +    void coulomb(const std::vector<const Pack*>& derivatives, const Blocks& support, ExxProgress& progress) const
 +    {
-+        const auto Ct = LRI_Cal_Aux::cal_Ds_transpose(C);
++        Blocks temporary;
++        if (!transpose || transpose->empty()) temporary = LRI_Cal_Aux::cal_Ds_transpose(C);
++        const Blocks& Ct = transpose && !transpose->empty() ? *transpose : temporary;
 +        const auto& X = X0;
 +        const Blocks Y = orient(Y0, false, true);
 +        GPU_Backend::Context context(exx.mpi_comm);
@@ -1542,8 +1558,8 @@
 +            dv[n] = &exx.lri.data_pool.at((strain ? "dVRs_" : "dVs_")+axis+names[4]);
 +            collect(dc[n]->Ds_ab, c_support);
 +            collect(dv[n]->Ds_ab, v_support);
-+            collect(dc[n]->real_derivatives, c_support);
-+            collect(dv[n]->real_derivatives, v_support);
++            collect(dc[n]->real_blocks, c_support);
++            collect(dv[n]->real_blocks, v_support);
 +        }
 +        // Both orientations visit every supported C centre. The V derivative
 +        // walks C rows, including rows split between device uploads.
@@ -1570,21 +1586,24 @@
 +    void evaluate(bool forces, bool strains) const
 +    {
 +        using Real = Global_Func::To_Real_t<T>;
-+        const auto& C = exx.lri.data_pool.at("Cs_"+names[0]).Ds_ab;
-+        const auto& V = exx.lri.data_pool.at("Vs_"+names[1]).Ds_ab;
++        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
++        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
 +        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
 +        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
 +        if (!std::is_same<T,Real>::value)
 +        {
 +            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
 +            typename Kernel::Blocks c, v, x, y;
-+            if (unpack_real(X,x) && unpack_real(Y,y) && unpack_real(C,c) && unpack_real(V,v))
++            if (unpack_real(X,x) && unpack_real(Y,y) &&
++                geometry_blocks(cp,c) && geometry_blocks(vp,v))
 +            {
-+                Kernel{exx,names,forces,strains,c,v,x,y}.run();
++                Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose}.run();
 +                return;
 +            }
 +        }
-+        GradientKernel<TA,Cell,N,T,T>{exx,names,forces,strains,C,V,X,Y}.run();
++        cp.materialize_blocks();
++        vp.materialize_blocks();
++        GradientKernel<TA,Cell,N,T,T>{exx,names,forces,strains,cp.Ds_ab,vp.Ds_ab,X,Y}.run();
 +    }
 +};
 +}
@@ -1601,7 +1620,7 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -24,6 +27,66 @@
+@@ -24,6 +27,82 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -1610,11 +1629,14 @@
 +    // shares the unweighted derivative with force and other components.
 +    std::map<TA, std::map<TAC, Tdata>> stress_weights;
 +
-+    // Only derivatives explicitly registered by the single-rank GPU
-+    // caller use this storage. Keep every non-real block in Ds_ab.
++    // The ABACUS caller opts in only after filtering and folding images.
++    // Derivatives may be mixed. Geometry is packed only as a complete set.
++    using Scalar = Tdata;
 +    using RealTensor = Tensor<Tdata_real>;
 +    using DerivativeCache = std::map<const Tdata*, RealTensor>;
-+    std::map<TA, std::map<TAC, RealTensor>> real_derivatives;
++    std::map<TA, std::map<TAC, RealTensor>> real_blocks;
++
++    decltype(real_blocks) real_transpose;
 +
 +    void compact_derivatives(DerivativeCache& shared)
 +    {
@@ -1638,27 +1660,40 @@
 +                    if (n != src.data->size()) { ++it; continue; }
 +                    match = shared.emplace(data, std::move(dst)).first;
 +                }
-+                real_derivatives[row.first][it->first] = match->second;
++                real_blocks[row.first][it->first] = RealTensor(src.shape,match->second.data);
 +                it = row.second.erase(it);
 +            }
 +        }
 +    }
 +
-+    void materialize_derivatives()
++    void compact_geometry()
 +    {
-+        for (const auto& row : real_derivatives)
++        DerivativeCache shared;
++        compact_derivatives(shared);
++        for (const auto& row : Ds_ab)
++            if (!row.second.empty())
++            {
++                materialize_blocks();
++                return;
++            }
++    }
++
++    void materialize_blocks()
++    {
++        real_transpose.clear();
++        for (const auto& row : real_blocks)
 +            for (const auto& item : row.second)
 +            {
 +                Tensor<Tdata> dst(item.second.shape);
 +                std::copy_n(item.second.ptr(), item.second.data->size(), dst.ptr());
 +                Ds_ab[row.first][item.first] = std::move(dst);
 +            }
-+        real_derivatives.clear();
++        real_blocks.clear();
 +    }
 +
 +    void materialize_stress()
 +    {
-+        materialize_derivatives();
++        materialize_blocks();
 +        if (stress_weights.empty()) return;
 +        for (auto& row : Ds_ab)
 +            for (auto& item : row.second)
@@ -1668,14 +1703,88 @@
  };
  
  
+@@ -40,6 +119,17 @@
+ 		return this->data_pool.at( this->data_ab_name.at(label) );
+ 	}
+ 
++    // Generic contractions always access full tensors, including when a
++    // later SCF iteration first acquires a nonzero imaginary component.
++    void restore_inputs() const
++    {
++        for (const auto& name : data_ab_name)
++        {
++            auto it = data_pool.find(name.second);
++            if (it != data_pool.end()) it->second.materialize_blocks();
++        }
++    }
++
+ 	std::map<std::string, Data_Pack<TA,TC,Tdata>> &data_pool;
+ 	std::unordered_map<Label::ab, std::string> &data_ab_name;
+ };
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -68,6 +68,8 @@
+@@ -68,6 +68,9 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
 +	this->data_pool[save_name].stress_weights.clear();
-+    this->data_pool[save_name].real_derivatives.clear();
++	this->data_pool[save_name].real_blocks.clear();
++	this->data_pool[save_name].real_transpose.clear();
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
  	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);
+--- a/include/RI/ri/LRI.hpp
++++ b/include/RI/ri/LRI.hpp
+@@ -12,17 +12,37 @@
+ namespace RI
+ {
+ 
++// The default infinity-norm test is existential. Multiplication, when
++// requested, precedes the comparison exactly as for a weighted tensor.
++template<class T>
++struct MaxBlockFilter
++{
++    using Real = Global_Func::To_Real_t<T>;
++    bool operator()(const Tensor<T>& block, Real threshold) const
++    {
++        if (threshold < 0) return true;
++        for (std::size_t n = 0; n < block.data->size(); ++n)
++            if (std::abs(block.ptr()[n]) > threshold) return true;
++        return false;
++    }
++
++    static bool weighted(const Tensor<T>& block, T weight, Real threshold)
++    {
++        if (threshold < 0) return true;
++        for (std::size_t n = 0; n < block.data->size(); ++n)
++            if (std::abs(block.ptr()[n]*weight) > threshold) return true;
++        return false;
++    }
++};
++
+ template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
+ LRI<TA,Tcell,Ndim,Tdata>::LRI()
+ {
+ 	this->data_ab_name.reserve(Label::array_ab.size());
+ 
+-	auto func_norm_max =
+-		[](const Tensor<Tdata> &D, const Tdata_real &threshold) -> bool
+-		{	return D.norm(std::numeric_limits<double>::max()) > threshold;	};
+ 	this->filter_funcs.reserve(Label::array_ab.size());
+ 	for(const Label::ab &label : Label::array_ab)
+-		this->filter_funcs[label] = func_norm_max;
++		this->filter_funcs[label] = MaxBlockFilter<Tdata>{};
+ 
+ 	for(std::size_t i=0; i<Ndim; ++i)
+ 		this->period[i] = std::numeric_limits<Tcell>::max()/4;		// /4 for not out of range when Array_Operator::operator%
+@@ -34,6 +54,10 @@
+ 	std::map<TA, std::map<TAC, Tensor<Tdata>>> &Ds_result,
+ 	const Tdata fac_add_Ds)
+ {
++#ifdef __GPU_RI
++    if (this->cal_mode != LRI_Cal_Mode::GPU)
++#endif
++        Data_Pack_Wrapper<TA,TC,Tdata>(this->data_pool,this->data_ab_name).restore_inputs();
+ 	if(this->cal_mode == LRI_Cal_Mode::CPU)
+ 		this->cal_loop3_CPU(labels, Ds_result, fac_add_Ds);
+ 	else if(this->cal_mode == LRI_Cal_Mode::CPU_fine_grained_lock)

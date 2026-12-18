@@ -50,7 +50,7 @@ case "$variant" in
     opt|check)
         # 此版 LibRI 的部分头文件使用 CRLF，仓库补丁统一使用 LF。
         sed -i 's/\r$//' LibRI/include/RI/physics/Exx.hpp LibRI/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h \
-            LibRI/include/RI/ri/Data_Pack.h LibRI/include/RI/ri/LRI-set.hpp
+            LibRI/include/RI/ri/Data_Pack.h LibRI/include/RI/ri/LRI-set.hpp LibRI/include/RI/ri/LRI.hpp
         patch --fuzz=0 -p1 -d LibRI < "$root/LibRI.patch"
         tar -C "$repo" -cf - CMakeLists.txt cmake source | tar -xf - -C abacus
         ;;

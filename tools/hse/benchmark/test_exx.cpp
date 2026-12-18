@@ -9,6 +9,7 @@
 #include <cmath>
 #include <complex>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -17,6 +18,25 @@ using Scalar = std::complex<double>;
 using Tensor = RI::Tensor<Scalar>;
 using Exchange = RI::Exx<int, int, 3, Scalar>;
 using Map = std::map<int, std::map<Exchange::TAC, Tensor>>;
+
+void check_screening()
+{
+    Tensor block({2,2});
+    block.ptr()[2] = Scalar(3,4);
+    const RI::MaxBlockFilter<Scalar> filter;
+    for (const double threshold : {-1.0, 0.0, std::nextafter(5.0,0.0), 5.0, 10.0})
+    {
+        for (const double weight : {-2.0, 0.0, 1.0, 3.0})
+        {
+            const Tensor weighted = block * Scalar(weight);
+            const bool reference = weighted.norm(std::numeric_limits<double>::max()) > threshold;
+            if (filter(weighted,threshold) != reference || filter.weighted(block,weight,threshold) != reference)
+            {
+                throw std::runtime_error("Weighted EXX screening mismatch");
+            }
+        }
+    }
+}
 
 void check(bool real_geometry, bool real_density)
 {
@@ -51,7 +71,8 @@ void check(bool real_geometry, bool real_density)
                 }
         return map;
     };
-    exx.set_Cs(generate('C',0),0);
+    const Map original = generate('C', 0);
+    exx.set_Cs(original,0);
     exx.set_Vs(generate('V',1),0);
     exx.set_Ds(generate('D',2),0.01);
     std::array<Map,3> dc, dv;
@@ -102,8 +123,27 @@ void check(bool real_geometry, bool real_density)
         return values;
     };
     const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    exx.lri.data_pool.at("Cs_").compact_geometry();
+    exx.lri.data_pool.at("Vs_").compact_geometry();
     const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, false);
+    const auto& transposed = exx.lri.data_pool.at("Cs_").real_transpose;
+    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.ptr();
     const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    if (real_geometry && real_density)
+    {
+        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.ptr() != cached)
+        {
+            throw std::runtime_error("EXX transpose was not reused");
+        }
+        const Map replacement = generate('C', 3);
+        exx.set_Cs(replacement, 0);
+        if (!transposed.empty() || !exx.lri.data_pool.at("Cs_").real_blocks.empty())
+        {
+            throw std::runtime_error("EXX geometry cache survived an ion step");
+        }
+        exx.set_Cs(original, 0);
+        exx.lri.data_pool.at("Cs_").compact_geometry();
+    }
     // 用二的幂精确拆开应力矩阵，检查单卡收缩和切回 CPU 的路径。
     for (auto& entry : exx.lri.data_pool)
     {
@@ -301,6 +341,7 @@ int main(int argc, char **argv)
 {
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
+    check_screening();
     check_local_exchange();
     check_time_reversal();
     check_tiles(1);

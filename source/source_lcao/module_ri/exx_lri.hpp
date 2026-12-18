@@ -289,6 +289,14 @@ void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int d
                         const std::string& key)
 {
     using namespace RI::Array_Operator;
+    using Pack = typename std::decay<decltype(lri.data_pool)>::type::mapped_type;
+    using Scalar = typename Pack::Scalar;
+    using Filter = RI::MaxBlockFilter<Scalar>;
+    bool default_filter = !labels.empty();
+    for (const auto label : labels)
+    {
+        default_filter = default_filter && lri.filter_funcs.at(label).template target<Filter>() != nullptr;
+    }
     Blocks kept;
     decltype(lri.data_pool.at(key).stress_weights) weights;
     for (const auto& row : dm)
@@ -297,27 +305,59 @@ void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int d
         {
             const auto& image = block.first;
             const auto delta = LRI_CV_Tools::displacement(ucell, row.first, image);
-            using Scalar = typename std::decay<decltype(*block.second.ptr())>::type;
             const Scalar weight(delta[dir]);
             if (weight == Scalar(0) && threshold >= 0)
             {
                 continue;
             }
-            const auto weighted = block.second * weight;
-            for (const auto label : labels)
+            bool retain = false;
+            if (default_filter)
             {
-                if (lri.filter_funcs.at(label)(weighted, threshold))
+                retain = Filter::weighted(block.second, weight, threshold);
+            }
+            else
+            {
+                const auto weighted = block.second * weight;
+                for (const auto label : labels)
                 {
-                    const auto folded = std::make_pair(image.first, image.second % lri.period);
-                    kept[row.first][folded] = block.second;
-                    weights[row.first][folded] = weight;
-                    break;
+                    if (lri.filter_funcs.at(label)(weighted, threshold))
+                    {
+                        retain = true;
+                        break;
+                    }
                 }
+            }
+            if (retain)
+            {
+                const auto folded = std::make_pair(image.first, image.second % lri.period);
+                kept[row.first][folded] = block.second;
+                weights[row.first][folded] = weight;
             }
         }
     }
     lri.set_tensors_map2(kept, labels, {{"flag_period", false}, {"flag_filter", false}}, key);
     lri.data_pool.at(key).stress_weights = std::move(weights);
+}
+
+// Compact after the Coulomb cache and unscreened gradients have been
+// released. All components in a group have the same original axis.
+template<class Pool>
+void compact_derivatives(Pool& pool, const std::string& name, bool stress)
+{
+    using Pack = typename Pool::mapped_type;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const std::string suffix = std::to_string(axis) + "_";
+        typename Pack::DerivativeCache shared;
+        pool.at(name + "s_" + suffix).compact_derivatives(shared);
+        if (stress)
+        {
+            for (int dir = 0; dir < 3; ++dir)
+            {
+                pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+            }
+        }
+    }
 }
 #endif
 
@@ -366,24 +406,6 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
                 progress.advance();
             }
         }
-#ifdef RI_COMPACT_STRESS
-        if (unique && !multi && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
-        {
-            // All filtering is finished. Keep the source alive until every
-            // component referring to this axis has been packed.
-            auto& pool = exx.lri.data_pool;
-            using Pack = typename std::decay<decltype(pool)>::type::mapped_type;
-            typename Pack::DerivativeCache shared;
-            pool.at(name + "s_" + suffix).compact_derivatives(shared);
-            if (stress)
-            {
-                for (int dir = 0; dir < 3; ++dir)
-                {
-                    pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
-                }
-            }
-        }
-#endif
         dm.clear();
     }
 }
@@ -599,6 +621,18 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     }
     this->exx_lri.set_Cs(Cs, this->info.C_threshold);
     Cs.clear();
+#ifdef RI_COMPACT_STRESS
+    if (!multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+    {
+        auto& pool = this->exx_lri.lri.data_pool;
+        pool.at("Cs_").compact_geometry();
+        pool.at("Vs_").compact_geometry();
+        if (cal_dCV && unique_v)
+        {
+            exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+        }
+    }
+#endif
     progress.advance();
     if (cal_dCV)
     {
@@ -607,6 +641,12 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         exx_ions::set_derivatives(this->exx_lri, ucell, ordered, c_labels, "dC",
                                   this->info.C_grad_threshold, this->info.C_grad_R_threshold,
                                   calculate_stress, unique_c, progress);
+#ifdef RI_COMPACT_STRESS
+        if (unique_c && !multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+        {
+            exx_ions::compact_derivatives(this->exx_lri.lri.data_pool, "dC", calculate_stress);
+        }
+#endif
         this->exx_lri.flag_finish.dCs = true;
         this->exx_lri.flag_finish.dCRs = calculate_stress;
     }
