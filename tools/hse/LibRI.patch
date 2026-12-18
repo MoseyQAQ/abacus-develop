@@ -1685,7 +1685,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,317 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1718,6 +1718,7 @@
 +    const Blocks& Y0;
 +
 +    const Blocks* transpose = nullptr;
++    bool reuse = false;
 +
 +    // Complex derivatives retain the original dot product.
 +    static Tensor<T> expand(const Tensor<T>& g) { return g; }
@@ -1815,28 +1816,34 @@
 +        Blocks unused;
 +        const Engine x{exx.period, queue, data, support, C, V, X, unused, U(1)};
 +        const Engine y{exx.period, queue, data, support, C, V, Y, unused, U(1)};
-+        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain) {
++        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain, bool crossed) {
 +            Projection projection{g};
-+            for (std::size_t n = 0; n < derivatives.size(); ++n)
-+            {
-+                const bool is_strain = n >= N;
-+                if (is_strain ? !strain : !force) continue;
-+                T value;
-+                if (!projection.get(*derivatives[n],i,k,n,value)) continue;
-+                if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
-+                else if (on_center) exx.force[n][i] += value;
-+                else exx.force[n][k.first] -= value;
-+            }
++            const auto project = [&](bool include_strain) {
++                for (std::size_t n = 0; n < derivatives.size(); ++n)
++                {
++                    const bool is_strain = n >= N;
++                    if (is_strain ? !include_strain : !force) continue;
++                    T value;
++                    if (!projection.get(*derivatives[n],i,k,n,value)) continue;
++                    if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
++                    else if (on_center) exx.force[n][i] += value;
++                    else exx.force[n][k.first] -= value;
++                }
++            };
++            project(strain);
++            // Swapping the ends keeps both force signs and diagonal
++            // strain flags. Each crossed strain appears in just one pass.
++            if (reuse) project(crossed ? !strain : strain);
 +        };
 +        // Only the first diagonal term and one crossed orientation enter
 +        // the strain derivative. Share these with the force calculation.
-+        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
++        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true,false); });
 +        if (force)
-+            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
++            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false,false); });
 +        if (force || reverse)
-+            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
++            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse,true); });
 +        if (force || !reverse)
-+            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
++            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse,true); });
 +    }
 +
 +    // Derivatives of the screened Coulomb interaction have support
@@ -1926,7 +1933,7 @@
 +        }
 +        // Mixed terms visit only dV-supported left rows. The diagonal
 +        // traverses all nonempty Ct rows, including those without dV.
-+        const std::size_t c_passes = force ? 8 : 4;
++        const std::size_t c_passes = force && !reuse ? 8 : 4;
 +        std::size_t v_steps = 0;
 +        for (const auto& row : C)
 +        {
@@ -1939,11 +1946,19 @@
 +        ExxProgress progress(label, c_passes * c_support.size() + v_steps,
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
-+        coefficients(true, dc, c_support, progress);
++        if (!reuse) coefficients(true, dc, c_support, progress);
 +        coulomb(dv, v_support, progress);
 +        progress.finish();
 +    }
 +};
++
++#ifdef RI_TEST_EXX_STREAM
++inline bool& used_gradient_pair()
++{
++    static bool enabled = false;
++    return enabled;
++}
++#endif
 +
 +template<class TA, class Cell, std::size_t N, class T>
 +struct ExxGradient
@@ -1956,6 +1971,9 @@
 +
 +    void evaluate(bool forces, bool strains) const
 +    {
++#ifdef RI_TEST_EXX_STREAM
++        used_gradient_pair() = false;
++#endif
 +        using Real = Global_Func::To_Real_t<T>;
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
@@ -1965,10 +1983,16 @@
 +        {
 +            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
 +            typename Kernel::Blocks c, v, x, y;
-+            if (unpack_real(X,x) && unpack_real(Y,y) &&
-+                geometry_blocks(cp,c) && geometry_blocks(vp,v))
++            const bool real = unpack_real(X,x) && unpack_real(Y,y) &&
++                              geometry_blocks(cp,c) && geometry_blocks(vp,v);
++            if (agree_exx(real,cp.split_centres,exx.mpi_comm))
 +            {
-+                Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose}.run();
++                const bool reuse = forces && strains &&
++                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
++#ifdef RI_TEST_EXX_STREAM
++                used_gradient_pair() = reuse;
++#endif
++                Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose,reuse}.run();
 +                return;
 +            }
 +        }

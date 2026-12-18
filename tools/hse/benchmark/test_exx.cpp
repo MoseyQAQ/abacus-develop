@@ -576,6 +576,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         {
             const std::array<std::string, 5> names{};
             RI::GPU_Data::ExxGradient<int, int, 3, Scalar>{exx, names, true}.evaluate(true, true);
+            if (RI::GPU_Data::used_gradient_pair() != (pair == PairCase::symmetric))
+                throw std::runtime_error("Unexpected gradient orientation reuse");
         }
         else
         {
@@ -693,6 +695,38 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         }
     }
     const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    if (pair == PairCase::symmetric)
+    {
+        // 只在进程 0 改动筛选掉的密度块。H 输入仍对称，dC 必须两端回退。
+        using Kernel = RI::GPU_Data::GradientKernel<int,int,3,Scalar,double>;
+        const std::array<std::string,5> names{};
+        auto& cp = exx.lri.data_pool.at("Cs_");
+        auto& vp = exx.lri.data_pool.at("Vs_");
+        const auto& screened = exx.lri.data_pool.at("Ds_").Ds_ab;
+        auto& full = exx.post_2D.saves.at("Ds_");
+        if (screened.at(0).count(perturbed)) throw std::runtime_error("Expected a screened density block");
+        Scalar& entry = full.at(0).at(perturbed).ptr()[0];
+        const Scalar saved = entry;
+        if (!rank) entry += 0.05;
+        Kernel::Blocks x, y;
+        if (!RI::GPU_Data::unpack_real(screened,x) || !RI::GPU_Data::unpack_real(full,y))
+            throw std::runtime_error("Expected real densities");
+        Kernel{exx,names,true,true,cp.real_blocks,vp.real_blocks,x,y,&cp.real_transpose,false}.run();
+        const auto force = exx.force;
+        const auto stress = exx.stress.copy();
+        RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,true}.evaluate(true,true);
+        entry = saved;
+        if (RI::GPU_Data::used_gradient_pair()) throw std::runtime_error("Asymmetric full D accepted");
+        for (int a = 0; a < 3; ++a)
+        {
+            for (const auto& f : force[a])
+                if (!(std::abs(exx.force[a].at(f.first)-f.second) <= 1e-11))
+                    throw std::runtime_error("Fallback force mismatch");
+            for (int b = 0; b < 3; ++b)
+                if (!(std::abs(exx.stress(a,b)-stress(a,b)) <= 1e-11))
+                    throw std::runtime_error("Fallback strain mismatch");
+        }
+    }
     const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
     double error = 0;
     for (const auto* result : {&gpu, &joint, &compact, &packed, &restored})

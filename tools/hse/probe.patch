@@ -749,44 +749,46 @@
  		{
 --- a/LibRI/include/RI/physics/Exx_Gradient.h
 +++ b/LibRI/include/RI/physics/Exx_Gradient.h
-@@ -30,6 +30,7 @@
-     const Blocks& Y0;
+@@ -31,6 +31,7 @@
  
      const Blocks* transpose = nullptr;
+     bool reuse = false;
 +    mutable HseProbe::GradientCheck<Blocks> check;
  
      // Complex derivatives retain the original dot product.
      static Tensor<T> expand(const Tensor<T>& g) { return g; }
-@@ -127,7 +128,9 @@
+@@ -128,8 +129,11 @@
          Blocks unused;
          const Engine x{exx.period, queue, data, support, C, V, X, unused, U(1)};
          const Engine y{exx.period, queue, data, support, C, V, Y, unused, U(1)};
--        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain) {
+-        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain, bool crossed) {
 +        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain, int pass) {
 +            if (HseProbe::symmetry()) check.check(pass,reverse,i,k,g);
 +            HseProbe::Timer timer(check.projection);
              Projection projection{g};
-             for (std::size_t n = 0; n < derivatives.size(); ++n)
-             {
-@@ -142,13 +145,13 @@
++            const bool crossed = pass >= 2;
+             const auto project = [&](bool include_strain) {
+                 for (std::size_t n = 0; n < derivatives.size(); ++n)
+                 {
+@@ -149,13 +153,13 @@
          };
          // Only the first diagonal term and one crossed orientation enter
          // the strain derivative. Share these with the force calculation.
--        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
+-        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true,false); });
 +        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true,0); });
          if (force)
--            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
+-            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false,false); });
 +            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false,1); });
          if (force || reverse)
--            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
+-            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse,true); });
 +            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse,2); });
          if (force || !reverse)
--            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
+-            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse,true); });
 +            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse,3); });
      }
  
      // Derivatives of the screened Coulomb interaction have support
-@@ -165,6 +168,7 @@
+@@ -172,6 +176,7 @@
          Blocks unused;
          const auto accumulate = [&](const TA& i, const Key& j, const Mat& g,
                                      bool left, bool right, bool strain) {
@@ -794,12 +796,12 @@
              Projection projection{g};
              for (std::size_t n = 0; n < derivatives.size(); ++n)
              {
-@@ -250,9 +254,21 @@
+@@ -257,9 +262,21 @@
          if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
          ExxProgress progress(label, c_passes * c_support.size() + v_steps,
                               MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 -        coefficients(false, dc, c_support, progress);
--        coefficients(true, dc, c_support, progress);
+-        if (!reuse) coefficients(true, dc, c_support, progress);
 -        coulomb(dv, v_support, progress);
 +        const auto measure = [&](const char* label, const auto& work) {
 +            check.projection = check.diagnostic = 0;
@@ -813,15 +815,15 @@
 +            std::fclose(file);
 +        };
 +        measure("dC.forward",[&](){ coefficients(false, dc, c_support, progress); });
-+        measure("dC.reverse",[&](){ coefficients(true, dc, c_support, progress); });
++        if (!reuse) measure("dC.reverse",[&](){ coefficients(true, dc, c_support, progress); });
 +        if (HseProbe::symmetry()) check.finish();
 +        measure("dV",[&](){ coulomb(dv, v_support, progress); });
          progress.finish();
      }
  };
-@@ -280,6 +296,12 @@
-             if (unpack_real(X,x) && unpack_real(Y,y) &&
-                 geometry_blocks(cp,c) && geometry_blocks(vp,v))
+@@ -299,8 +316,14 @@
+                               geometry_blocks(cp,c) && geometry_blocks(vp,v);
+             if (agree_exx(real,cp.split_centres,exx.mpi_comm))
              {
 +                if (HseProbe::symmetry())
 +                {
@@ -829,6 +831,9 @@
 +                    HseProbe::adjoint("Dscreen.force",x,x,exx.period);
 +                    HseProbe::adjoint("Dfull.force",y,y,exx.period);
 +                }
-                 Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose}.run();
-                 return;
-             }
+                 const bool reuse = forces && strains &&
+-                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
++                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm) && !HseProbe::symmetry();
+ #ifdef RI_TEST_EXX_STREAM
+                 used_gradient_pair() = reuse;
+ #endif
