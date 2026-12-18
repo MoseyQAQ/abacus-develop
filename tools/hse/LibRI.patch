@@ -1218,9 +1218,62 @@
 +#endif
  
  namespace RI
-@@ -288,4 +292,19 @@
+@@ -95,14 +99,25 @@
+ 	const std::string &save_name_suffix)
+ {
+-	this->lri.set_tensors_map2(
+-		Ds,
+-		{Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2},
+-		{{"threshold_filter", threshold}},
+-		"Ds_"+save_name_suffix );
+-	this->flag_finish.Ds = true;
+-	this->flag_finish.Ds_delta = false;
+-
+-	//if()
+-		this->post_2D.saves["Ds_"+save_name_suffix] = this->post_2D.set_tensors_map2(Ds);
++    const std::string key = "Ds_"+save_name_suffix;
++    const std::vector<Label::ab> labels{Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2};
++    const auto geometry = this->lri.data_pool.find("Cs_");
++    if (geometry != this->lri.data_pool.end() && geometry->second.split_centres)
++    {
++        // The centre decomposition already needs the full density on each
++        // rank. Keep a shallow, unscreened view for energy and gradients.
++        auto& full = this->post_2D.saves[key];
++        full.clear();
++        full = this->lri.parallel->comm_tensors_map2(labels, RI_Tools::cal_period(Ds,this->lri.period));
++        this->lri.set_tensors_map2(full, labels, {{"threshold_filter", threshold},
++                                   {"flag_comm", false}, {"flag_period", false}}, key);
++        this->lri.data_pool.at(key).split_centres = true;
++    }
++    else
++    {
++        this->lri.set_tensors_map2(Ds, labels, {{"threshold_filter", threshold}}, key);
++        this->post_2D.saves[key] = this->post_2D.set_tensors_map2(Ds);
++    }
++    this->flag_finish.Ds = true;
++    this->flag_finish.Ds_delta = false;
  }
+ template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
+@@ -279,11 +294,30 @@
+ 		this->Hs);
  
+-	//if()
+-		this->energy = this->post_2D.cal_energy(
+-			this->post_2D.saves["Ds_"+save_names_suffix[2]],
+-			this->post_2D.set_tensors_map2(this->Hs) );
++    const std::string key = "Ds_"+save_names_suffix[2];
++    const auto& density = this->post_2D.saves.at(key);
++    // H is a sum of rank-local contributions. With a replicated D,
++    // cal_energy only needs to reduce the scalar dot product.
++    if (!this->flag_finish.Ds_delta && this->lri.data_pool.at(key).split_centres)
++        this->energy = this->post_2D.cal_energy(density, this->Hs);
++    else
++        this->energy = this->post_2D.cal_energy(density, this->post_2D.set_tensors_map2(this->Hs));
+ 
+ 	if(!this->flag_save_result.Hs)
+ 		this->Hs.clear();
++}
++
 +// Restore the original LibRI distribution for a backend change or a
 +// request for the full derivative Hamiltonian.
 +template<class LRI>
@@ -1234,11 +1287,9 @@
 +        pack.index_Ds_ab = RI_Tools::get_index(pack.Ds_ab);
 +        pack.local_derivative = false;
 +    }
-+}
-+
- template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
- void Exx<TA,Tcell,Ndim,Tdata>::cal_force(
-@@ -298,4 +317,22 @@
+ }
+ 
+@@ -298,4 +332,22 @@
  	assert(this->flag_finish.dCs);
  	assert(this->flag_finish.dVs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1261,49 +1312,49 @@
 +
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
-@@ -317,4 +354,5 @@
+@@ -317,4 +369,5 @@
  				this->dHs[ipos][0],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -323,4 +361,5 @@
+@@ -323,4 +376,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -332,4 +371,5 @@
+@@ -332,4 +386,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -356,4 +396,5 @@
+@@ -356,4 +411,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -365,4 +406,5 @@
+@@ -365,4 +421,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -371,4 +413,5 @@
+@@ -371,4 +428,5 @@
  				this->dHs[ipos][1],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -388,4 +431,5 @@
+@@ -388,4 +446,5 @@
  		this->force[ipos] = this->post_2D.reduce_force(force_ipos);
  	} // end for(ipos)
 +    progress.finish();
  }
  
-@@ -402,6 +446,27 @@
+@@ -402,6 +461,27 @@
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
 -
@@ -1333,25 +1384,25 @@
 +    this->stress = Tensor<Tdata>({Npos, Npos});
  
  	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
-@@ -420,4 +485,5 @@
+@@ -420,4 +500,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -429,4 +495,5 @@
+@@ -429,4 +510,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -438,4 +505,5 @@
+@@ -438,4 +520,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->stress(ipos0,ipos1) = post_2D.cal_energy(
-@@ -446,4 +514,5 @@
+@@ -446,4 +529,5 @@
  				this->dHRs[ipos0][ipos1].clear();
  		}
 +    progress.finish();
@@ -1359,7 +1410,7 @@
  
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,287 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1603,6 +1654,7 @@
 +        const std::size_t c_passes = force ? 8 : 4;
 +        const std::size_t v_passes = 1 + (force ? 2 : 0) + (stress ? 1 : 0);
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
++        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
 +        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
@@ -1627,17 +1679,7 @@
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
 +        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
-+        const auto& post = exx.post_2D.saves.at("Ds_"+names[2]);
-+        // The post-processing density is unscreened and distributed. Gather
-+        // it only once, after the last electronic iteration.
-+        typename SparseExx<TA,std::array<Cell,N>,T>::Blocks full;
-+        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1)
-+        {
-+            std::set<TA> atoms;
-+            for (const auto& atom : exx.atoms_pos) atoms.insert(atom.first);
-+            full = Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm,post,atoms,atoms);
-+        }
-+        const auto& Y = MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1 ? full : post;
++        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
 +        if (!std::is_same<T,Real>::value)
 +        {
 +            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
@@ -1673,13 +1715,13 @@
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
 +
-+    // Optional image weights for single-rank stress. Each retained block
++    // Optional image weights for rank-local stress. Each retained block
 +    // shares the unweighted derivative with force and other components.
 +    std::map<TA, std::map<TAC, Tdata>> stress_weights;
 +
 +    // The ABACUS caller opts in only after filtering and folding images.
 +    // Derivatives may be mixed. Geometry is packed only as a complete set.
-+    // C may be shared by all ranks while dC and dV stay on their owner.
++    // C and D are replicated while dC and dV stay on their owner.
 +    bool split_centres = false;
 +    bool local_derivative = false;
 +    using Scalar = Tdata;
@@ -1778,7 +1820,7 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
-+	this->data_pool[save_name].split_centres = false;
++    this->data_pool[save_name].split_centres = false;
 +    this->data_pool[save_name].local_derivative = false;
 +    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
