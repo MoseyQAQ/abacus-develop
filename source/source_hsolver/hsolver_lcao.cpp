@@ -25,7 +25,12 @@
 #include "dm_cusolver.h"
 #endif
 
+#ifdef __CUDA
+#include "diago_cusolver.h"
+#endif
+
 #include <iostream>
+#include <memory>
 
 namespace hsolver
 {
@@ -72,6 +77,15 @@ void HSolverLCAO<TK>::solve(HSMatrix<TK>& hs,
 #endif
             if (this->kpar_lcao == 1)
             {
+#ifdef __CUDA
+                // One handle and workspace per sweep. The overlap-cutoff
+                // path may change the matrix order separately at each k.
+                std::unique_ptr<DiagoCusolver<TK>> solver;
+                if (this->method == "cusolver" && this->overlap_cutoff == 0.0 && psi.get_nk() > 1)
+                {
+                    solver.reset(new DiagoCusolver<TK>(this->nlocal, this->nbands));
+                }
+#endif
                 /// Loop over k points for solve Hamiltonian to eigenpairs(eigenvalues and eigenvectors).
                 for (int ik = 0; ik < psi.get_nk(); ++ik)
                 {
@@ -85,6 +99,13 @@ void HSolverLCAO<TK>::solve(HSMatrix<TK>& hs,
 
                     /// solve eigenvector and eigenvalue for H(k)
                     double* eigenvalues = &pes->ekb(ik, 0);
+#ifdef __CUDA
+                    if (solver)
+                    {
+                        solver->diag(hk, sk, psi, eigenvalues);
+                        continue;
+                    }
+#endif
                     this->hamiltSolvePsiK(hk, sk, psi, eigenvalues, ik, nullptr);
                 }
             }

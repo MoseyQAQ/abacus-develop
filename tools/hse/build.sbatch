@@ -48,8 +48,8 @@ extract_dependency LibDDLA userchba/LibDDLA 0a65e570d3d3bc70e4d53a7e992b2de60abc
 mkdir abacus
 case "$variant" in
     opt|check)
-        # 此版 LibRI 的 Exx.hpp 使用 CRLF，仓库补丁统一使用 LF。
-        sed -i 's/\r$//' LibRI/include/RI/physics/Exx.hpp
+        # 此版 LibRI 的两个头文件使用 CRLF，仓库补丁统一使用 LF。
+        sed -i 's/\r$//' LibRI/include/RI/physics/Exx.hpp LibRI/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h
         patch --fuzz=0 -p1 -d LibRI < "$root/LibRI.patch"
         tar -C "$repo" -cf - CMakeLists.txt cmake source | tar -xf - -C abacus
         ;;

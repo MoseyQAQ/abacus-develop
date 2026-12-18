@@ -1,3 +1,57 @@
+--- a/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h
++++ b/include/RI/comm/mix/Communicate_Tensors_Map_Judge.h
+@@ -7,6 +7,7 @@
+ 
+ #include "Communicate_Tensors_Map.h"
+ #include "../../global/Cereal_Types.h"
++#include "../../global/MPI_Wrapper.h"
+ #include <Comm/example/Communicate_Map-2.h>
+ #include "../example/Communicate_Map_Period.h"
+ #include "../example/Communicate_Map_Combine.h"
+@@ -20,6 +21,21 @@
+ 
+ namespace Communicate_Tensors_Map_Judge
+ {
++    // For a single rank the original key predicate selects the complete
++    // receive set. Preserve independent tensor storage without a round trip
++    // through serialization, MPI and the receive-side merge.
++    template<typename TA, typename TAC, typename Tdata, typename Judge>
++    std::map<TA,std::map<TAC,Tensor<Tdata>>>
++    select_local(const std::map<TA,std::map<TAC,Tensor<Tdata>>>& src, const Judge& judge)
++    {
++        std::map<TA,std::map<TAC,Tensor<Tdata>>> result;
++        for (const auto& row : src)
++            for (const auto& block : row.second)
++                if (judge.judge(std::make_tuple(row.first,block.first)))
++                    result[row.first].emplace(block.first,block.second.empty() ? block.second : block.second.copy());
++        return result;
++    }
++
+ 	template<typename TA, typename Tdata>
+ 	std::map<TA,Tensor<Tdata>>
+ 	comm_map(
+@@ -42,6 +58,10 @@
+ 		Comm::Communicate_Map::Judge_Map2<TA,TAC> judge;
+ 		judge.s0 = s0;
+ 		judge.s1 = s1;
++#ifdef __DDLA_RI
++        if (MPI_Wrapper::mpi_get_size(mpi_comm) == 1)
++            return select_local(Ds_in, judge);
++#endif
+ 		return Communicate_Tensors_Map::comm_map2(mpi_comm, Ds_in, judge);
+ 	}
+ 
+@@ -69,6 +89,10 @@
+ 		Communicate_Map_Period::Judge_Map2_First<TA> judge;
+ 		judge.s0 = s0;
+ 		judge.s1 = s1;
++#ifdef __DDLA_RI
++        if (MPI_Wrapper::mpi_get_size(mpi_comm) == 1)
++            return select_local(Ds_in, judge);
++#endif
+ 		return Communicate_Tensors_Map::comm_map2(mpi_comm, Ds_in, judge);
+ 	}
+ 
 --- a/include/RI/ri/LRI-cal_loop3_GPU.hpp
 +++ b/include/RI/ri/LRI-cal_loop3_GPU.hpp
 @@ -22,6 +22,10 @@
@@ -35,7 +89,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,891 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -812,6 +866,25 @@
 +    }
 +};
 +
++template<class Source, class TA, class Key, class Real>
++bool unpack_real(const Source& input, std::map<TA,std::map<Key,Tensor<Real>>>& real)
++{
++    for (const auto& row : input)
++        for (const auto& item : row.second)
++        {
++            const auto& src = item.second;
++            Tensor<Real> r(src.shape);
++            for (std::size_t i = 0; i < src.data->size(); ++i)
++            {
++                const auto value = src.ptr()[i];
++                if (std::imag(value) != 0) return false;
++                r.ptr()[i] = std::real(value);
++            }
++            real[row.first][item.first] = std::move(r);
++        }
++    return true;
++}
++
 +// Use the real double-precision kernels only for exactly real inputs.
 +// Even a single nonzero imaginary component selects the full complex path.
 +template<class TA, class TC, class T>
@@ -827,7 +900,6 @@
 +                   std::complex<Real> factor, GPU_Backend::Queue queue)
 +{
 +    using Complex = std::complex<Real>;
-+    using Source = typename SparseExx<TA,TC,Complex>::Blocks;
 +    using Engine = SparseExx<TA,TC,Real>;
 +    using Blocks = typename Engine::Blocks;
 +    using Block = Label::ab;
@@ -836,24 +908,8 @@
 +    const auto& D = wrapper(Block::a1b1).Ds_ab;
 +    if (&C != &wrapper(Block::b).Ds_ab || &D != &wrapper(Block::a1b2).Ds_ab ||
 +        &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
-+    const auto unpack = [](const Source& input, Blocks& real) {
-+        for (const auto& row : input)
-+            for (const auto& item : row.second)
-+            {
-+                const auto& src = item.second;
-+                Tensor<Real> r(src.shape);
-+                for (std::size_t i = 0; i < src.data->size(); ++i)
-+                {
-+                    const Complex value = src.ptr()[i];
-+                    if (value.imag() != 0) return false;
-+                    r.ptr()[i] = value.real();
-+                }
-+                real[row.first][item.first] = std::move(r);
-+            }
-+        return true;
-+    };
 +    Blocks c, v, d, h;
-+    if (!unpack(D,d) || !unpack(C,c) || !unpack(V,v)) return false;
++    if (!unpack_real(D,d) || !unpack_real(C,c) || !unpack_real(V,v)) return false;
 +    const auto ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    TensorBuffer<Real> data(queue);
 +    data.append(c);
@@ -973,7 +1029,7 @@
  
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,220 @@
 +#pragma once
 +
 +#include "../ri/gpu/Sparse_Exx.h"
@@ -983,23 +1039,32 @@
 +
 +// Single-rank contractions for derivatives of the EXX energy. The caller
 +// falls back to the full derivative Hamiltonians when they must be saved.
-+template<class TA, class Cell, std::size_t N, class T>
-+struct ExxGradient
++template<class TA, class Cell, std::size_t N, class T, class U>
++struct GradientKernel
 +{
-+    using Engine = SparseExx<TA,std::array<Cell,N>,T>;
++    using Engine = SparseExx<TA,std::array<Cell,N>,U>;
 +    using Key = typename Engine::Key;
 +    using Blocks = typename Engine::Blocks;
-+    using Mat = Tensor<T>;
++    using Mat = Tensor<U>;
++    using Original = typename SparseExx<TA,std::array<Cell,N>,T>::Blocks;
 +    using Tag = Label::ab_ab;
 +    using Block = Label::ab;
 +
 +    Exx<TA,Cell,N,T>& exx;
 +    const std::array<std::string,5>& names;
++    const bool force;
 +    const bool stress;
++    const Blocks& C;
++    const Blocks& V0;
++    const Blocks& X0;
++    const Blocks& Y0;
 +
-+    const Blocks& blocks(const std::string& name) const
++    // Derivatives keep the original complex representation even when the
++    // coefficients themselves can be evaluated with real GEMMs.
++    static Tensor<T> expand(const Tensor<T>& g) { return g; }
++    template<class R> static Tensor<T> expand(const Tensor<R>& g)
 +    {
-+        return exx.lri.data_pool.at(name).Ds_ab;
++        return Global_Func::convert<T>(g);
 +    }
 +
 +    // Reverse the two centres, including the periodic displacement. Do not
@@ -1027,71 +1092,79 @@
 +    // Differentiate C on the left, then swap both ends to differentiate C
 +    // on the right. X is filtered, Y is the conjugated post-processing D.
 +    // Diagonal: X_ij Y_kl or Y_ij X_kl. Cross: X_il Y_kj or Y_il X_kj.
-+    void coefficients(bool reverse, const std::vector<const Blocks*>& derivatives,
++    void coefficients(bool reverse, const std::vector<const Original*>& derivatives,
 +                      const Blocks& support) const
 +    {
-+        const auto& C = blocks("Cs_"+names[0]);
-+        const Blocks V = orient(blocks("Vs_"+names[1]), reverse, false);
-+        const Blocks X = orient(blocks("Ds_"+names[2]), reverse, false);
-+        const Blocks Y = orient(exx.post_2D.saves.at("Ds_"+names[2]), reverse, true);
++        const Blocks V = orient(V0, reverse, false);
++        const Blocks X = orient(X0, reverse, false);
++        const Blocks Y = orient(Y0, reverse, true);
 +        GPU_Backend::Context context(exx.mpi_comm);
 +        const auto queue = context.queue();
-+        TensorBuffer<T> data(queue);
++        TensorBuffer<U> data(queue);
 +        data.append(C);
 +        data.append(V);
 +        data.append(X);
 +        data.append(Y);
 +        data.upload();
 +        Blocks unused;
-+        const Engine x{exx.period, queue, data, support, C, V, X, unused, T(1)};
-+        const Engine y{exx.period, queue, data, support, C, V, Y, unused, T(1)};
-+        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center) {
++        const Engine x{exx.period, queue, data, support, C, V, X, unused, U(1)};
++        const Engine y{exx.period, queue, data, support, C, V, Y, unused, U(1)};
++        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain) {
++            const Tensor<T> coeff = expand(g);
 +            for (std::size_t n = 0; n < derivatives.size(); ++n)
 +            {
-+                const Mat& dc = Global_Func::find(*derivatives[n], i, k);
++                const bool is_strain = n >= N;
++                if (is_strain ? !strain : !force) continue;
++                const Tensor<T>& dc = Global_Func::find(*derivatives[n], i, k);
 +                if (dc.empty()) continue;
-+                const T value = Blas_Interface::dotu(g, dc);
-+                if (stress) exx.stress(n / N, n % N) += value;
++                const T value = Blas_Interface::dotu(coeff, dc);
++                if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
 +                else if (on_center) exx.force[n][i] += value;
 +                else exx.force[n][k.first] -= value;
 +            }
 +        };
-+        const auto neighbour = [&](const TA& i, const Key& k, const Mat& g) { apply(i,k,g,false); };
-+        const auto center = [&](const TA& i, const Key& k, const Mat& g) { apply(i,k,g,true); };
-+        x.gradient(Y, false, neighbour);
-+        if (!stress) y.gradient(X, false, center);
-+        if (!stress || reverse) x.gradient(Y, true, neighbour);
-+        if (!stress || !reverse) y.gradient(X, true, center);
++        // Only the first diagonal term and one crossed orientation enter
++        // the strain derivative. Share these with the force calculation.
++        x.gradient(Y, false, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
++        if (force)
++            y.gradient(X, false, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
++        if (force || reverse)
++            x.gradient(Y, true, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
++        if (force || !reverse)
++            y.gradient(X, true, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
 +    }
 +
 +    // Derivatives of the screened Coulomb interaction have support
 +    // independent of V itself. Accumulate with the original centre signs.
-+    void coulomb(const std::vector<const Blocks*>& derivatives, const Blocks& support) const
++    void coulomb(const std::vector<const Original*>& derivatives, const Blocks& support) const
 +    {
-+        const auto& C = blocks("Cs_"+names[0]);
 +        const auto Ct = LRI_Cal_Aux::cal_Ds_transpose(C);
-+        const auto& X = blocks("Ds_"+names[2]);
-+        const Blocks Y = orient(exx.post_2D.saves.at("Ds_"+names[2]), false, true);
++        const auto& X = X0;
++        const Blocks Y = orient(Y0, false, true);
 +        GPU_Backend::Context context(exx.mpi_comm);
 +        const auto queue = context.queue();
-+        TensorBuffer<T> data(queue);
++        TensorBuffer<U> data(queue);
 +        data.append(C);
 +        data.append(Ct);
 +        data.append(X);
 +        data.append(Y);
 +        data.upload();
 +        Blocks unused;
-+        const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, T(1)};
-+        const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, T(1)};
-+        const Engine xb{exx.period, queue, data, Ct, C, support, X, unused, T(1)};
-+        const Engine yb{exx.period, queue, data, Ct, C, support, Y, unused, T(1)};
-+        const auto accumulate = [&](const TA& i, const Key& j, const Mat& g, bool left, bool right) {
++        const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, U(1)};
++        const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, U(1)};
++        const Engine xb{exx.period, queue, data, Ct, C, support, X, unused, U(1)};
++        const Engine yb{exx.period, queue, data, Ct, C, support, Y, unused, U(1)};
++        const auto accumulate = [&](const TA& i, const Key& j, const Mat& g,
++                                    bool left, bool right, bool strain) {
++            const Tensor<T> coeff = expand(g);
 +            for (std::size_t n = 0; n < derivatives.size(); ++n)
 +            {
-+                const Mat& dv = Global_Func::find(*derivatives[n], i, j);
++                const bool is_strain = n >= N;
++                if (is_strain ? !strain : !(left || right)) continue;
++                const Tensor<T>& dv = Global_Func::find(*derivatives[n], i, j);
 +                if (dv.empty()) continue;
-+                const T value = Blas_Interface::dotu(g, dv);
-+                if (stress) exx.stress(n/N,n%N) += value;
++                const T value = Blas_Interface::dotu(coeff, dv);
++                if (is_strain) exx.stress((n-N)/N,(n-N)%N) += value;
 +                else
 +                {
 +                    if (left) exx.force[n][i] += value;
@@ -1099,44 +1172,80 @@
 +                }
 +            }
 +        };
-+        const auto both = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,true,true); };
-+        const auto left = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,true,false); };
-+        const auto right = [&](const TA& i, const Key& j, const Mat& g) { accumulate(i,j,g,false,true); };
-+        if (stress) y.gradient_v(x, false, both);
-+        else x.gradient_v(y, false, both);
-+        xb.gradient_v(yb, true, left);
-+        if (!stress) yb.gradient_v(xb, true, right);
++        if (stress)
++            y.gradient_v(x, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,false,true); });
++        if (force)
++            x.gradient_v(y, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,true,true,false); });
++        xb.gradient_v(yb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,force,false,true); });
++        if (force)
++            yb.gradient_v(xb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,true,false); });
 +    }
 +
 +    void run() const
 +    {
 +        if (stress)
 +        {
-+            exx.stress = Mat({N,N});
++            exx.stress = Tensor<T>({N,N});
 +            for (auto& h : exx.dHRs) for (auto& axis : h) axis.clear();
 +        }
-+        else
++        if (force)
 +        {
 +            for (auto& f : exx.force) f.clear();
 +            for (auto& h : exx.dHs) for (auto& side : h) side.clear();
 +        }
-+
-+        std::vector<const Blocks*> dc, dv;
++        // Only the union of keys is needed for traversal. No derivative
++        // tensor is duplicated or converted to the GEMM working type.
++        std::vector<const Original*> dc(N,nullptr), dv(N,nullptr);
 +        Blocks c_support, v_support;
-+        for (std::size_t n = 0; n < (stress ? N*N : N); ++n)
++        const auto collect = [&](const Original& d, Blocks& keys) {
++            for (const auto& row : d)
++                for (const auto& item : row.second)
++                    keys[row.first][item.first].shape = item.second.shape;
++        };
++        if (stress) { dc.resize(N+N*N); dv.resize(N+N*N); }
++        for (std::size_t n = force ? 0 : N; n < dc.size(); ++n)
 +        {
-+            const std::string axis = stress ? std::to_string(n/N)+"_"+std::to_string(n%N)+"_"
++            const bool strain = n >= N;
++            const std::string axis = strain ? std::to_string((n-N)/N)+"_"+std::to_string((n-N)%N)+"_"
 +                                            : std::to_string(n)+"_";
-+            dc.push_back(&blocks((stress ? "dCRs_" : "dCs_")+axis+names[3]));
-+            dv.push_back(&blocks((stress ? "dVRs_" : "dVs_")+axis+names[4]));
-+            for (const auto& row : *dc.back())
-+                c_support[row.first].insert(row.second.begin(), row.second.end());
-+            for (const auto& row : *dv.back())
-+                v_support[row.first].insert(row.second.begin(), row.second.end());
++            dc[n] = &exx.lri.data_pool.at((strain ? "dCRs_" : "dCs_")+axis+names[3]).Ds_ab;
++            dv[n] = &exx.lri.data_pool.at((strain ? "dVRs_" : "dVs_")+axis+names[4]).Ds_ab;
++            collect(*dc[n], c_support);
++            collect(*dv[n], v_support);
 +        }
 +        coefficients(false, dc, c_support);
 +        coefficients(true, dc, c_support);
 +        coulomb(dv, v_support);
++    }
++};
++
++template<class TA, class Cell, std::size_t N, class T>
++struct ExxGradient
++{
++    Exx<TA,Cell,N,T>& exx;
++    const std::array<std::string,5>& names;
++    const bool stress;
++
++    void run() const { evaluate(!stress, stress); }
++
++    void evaluate(bool forces, bool strains) const
++    {
++        using Real = Global_Func::To_Real_t<T>;
++        const auto& C = exx.lri.data_pool.at("Cs_"+names[0]).Ds_ab;
++        const auto& V = exx.lri.data_pool.at("Vs_"+names[1]).Ds_ab;
++        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
++        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
++        if (!std::is_same<T,Real>::value)
++        {
++            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
++            typename Kernel::Blocks c, v, x, y;
++            if (unpack_real(X,x) && unpack_real(Y,y) && unpack_real(C,c) && unpack_real(V,v))
++            {
++                Kernel{exx,names,forces,strains,c,v,x,y}.run();
++                return;
++            }
++        }
++        GradientKernel<TA,Cell,N,T,T>{exx,names,forces,strains,C,V,X,Y}.run();
 +    }
 +};
 +}

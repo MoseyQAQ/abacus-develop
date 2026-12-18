@@ -89,10 +89,13 @@ struct DeviceBuffers
     {
         const std::size_t matrix_bytes = sizeof(T) * static_cast<std::size_t>(n) * n;
         const std::size_t eigenvalue_bytes = sizeof(double) * n;
-        CHECK_CUDA(cudaMalloc(&h, matrix_bytes));
-        CHECK_CUDA(cudaMalloc(&s, matrix_bytes));
-        CHECK_CUDA(cudaMalloc(&eigenvalues, eigenvalue_bytes));
-        CHECK_CUDA(cudaMalloc(&info, sizeof(int)));
+        if (h == nullptr)
+        {
+            CHECK_CUDA(cudaMalloc(&h, matrix_bytes));
+            CHECK_CUDA(cudaMalloc(&s, matrix_bytes));
+            CHECK_CUDA(cudaMalloc(&eigenvalues, eigenvalue_bytes));
+            CHECK_CUDA(cudaMalloc(&info, sizeof(int)));
+        }
         CHECK_CUDA(cudaMemcpy(h, host_h, matrix_bytes, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(s, host_s, matrix_bytes, cudaMemcpyHostToDevice));
     }
@@ -118,6 +121,13 @@ struct DeviceBuffers
     }
 };
 } // namespace
+
+struct Diag_Cusolver_gvd::ComplexWorkspace
+{
+    DeviceBuffers<cuDoubleComplex> buffers;
+    int order = 0;
+    int lwork = 0;
+};
 
 Diag_Cusolver_gvd::Diag_Cusolver_gvd() { CHECK_CUSOLVER(cusolverDnCreate(&handle_)); }
 
@@ -289,15 +299,23 @@ void Diag_Cusolver_gvd::solve_full(
 {
     release_eigenvectors();
     static_assert(sizeof(std::complex<double>) == sizeof(cuDoubleComplex), "Unexpected complex representation");
-    DeviceBuffers<cuDoubleComplex> device;
+    if (!complex_workspace_ || complex_workspace_->order != n)
+    {
+        complex_workspace_.reset(new ComplexWorkspace);
+        complex_workspace_->order = n;
+    }
+    DeviceBuffers<cuDoubleComplex>& device = complex_workspace_->buffers;
     device.upload(n, h, s);
-    int lwork = 0;
-    cusolverStatus_t status = cusolverDnZhegvd_bufferSize(
-        handle_, problem_type, job, triangle, n, device.h, n, device.s, n, device.eigenvalues, &lwork);
-    check_status(status, "Zhegvd workspace query", n, nbands);
-    const std::size_t work_bytes = sizeof(cuDoubleComplex) * static_cast<std::size_t>(lwork);
-    CHECK_CUDA(cudaMalloc(&device.work, work_bytes));
-    status = cusolverDnZhegvd(
+    int& lwork = complex_workspace_->lwork;
+    if (device.work == nullptr)
+    {
+        const cusolverStatus_t query = cusolverDnZhegvd_bufferSize(
+            handle_, problem_type, job, triangle, n, device.h, n, device.s, n, device.eigenvalues, &lwork);
+        check_status(query, "Zhegvd workspace query", n, nbands);
+        const std::size_t work_bytes = sizeof(cuDoubleComplex) * static_cast<std::size_t>(lwork);
+        CHECK_CUDA(cudaMalloc(&device.work, work_bytes));
+    }
+    const cusolverStatus_t status = cusolverDnZhegvd(
         handle_, problem_type, job, triangle, n, device.h, n, device.s, n, device.eigenvalues, device.work, lwork,
         device.info);
     check_status(status, "Zhegvd", n, nbands);

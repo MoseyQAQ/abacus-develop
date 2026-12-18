@@ -126,6 +126,13 @@ ABACUS. The build script in `tools/hse/` normalizes line endings and applies
 the patch to a temporary copy. An unmodified LibRI uses its own contraction
 path.
 
+For spin-degenerate single-rank SCF on a time-reversal reduced mesh, the
+optimized path checks the multiplicities and the imaginary components of
+the density at self-inverse k points. It projects roundoff-sized residuals
+out of the real-space density before screening. The screening thresholds
+and the `exx_real_number` input setting are unchanged. General complex
+densities retain the complex contraction.
+
 Use [DDLA v0.0.7](https://github.com/userchba/LibDDLA/releases/tag/v0.0.7)
 or a newer compatible release, built with CUDA support. ABACUS consumes its
 installed `LibDDLAConfig.cmake` package, `ddla::ddla` target and public

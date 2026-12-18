@@ -2,6 +2,7 @@
 #define DIAG_CUSOLVER_CUH
 
 #include <complex>
+#include <memory>
 #include <string>
 
 #include <cusolverDn.h>
@@ -51,6 +52,8 @@ class Diag_Cusolver_gvd
     bool density_from_retained(int bands, const double* weights, double* density, std::string& error);
 
   private:
+    struct ComplexWorkspace;
+    std::unique_ptr<ComplexWorkspace> complex_workspace_;
     void release_eigenvectors();
     double* eigenvectors_ = nullptr;
     double* weighted_vectors_ = nullptr;

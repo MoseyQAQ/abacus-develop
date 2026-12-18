@@ -129,6 +129,52 @@ void Exx_LRI_Interface<T, Tdata>::cal_exx_fixed_density(
     this->cal_exx_elec(Ds, ucell, pv, rotation);
 }
 
+template <typename T, typename Tdata>
+bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
+{
+#ifdef RI_GPU_SPARSE_EXX_H
+    if (!this->flag_finish.init || !this->flag_finish.ions || !this->flag_finish.elec || this->get_Hexxs().size() != 1)
+    {
+        return false;
+    }
+    RI::Exx<int, int, 3, Tdata> &exchange = this->exx_ptr->get();
+    if (exchange.lri.cal_mode != RI::LRI_Cal_Mode::GPU || exchange.flag_save_result.dHs ||
+        exchange.flag_save_result.dHRs || !exchange.flag_finish.dCs || !exchange.flag_finish.dVs ||
+        !exchange.flag_finish.dCRs || !exchange.flag_finish.dVRs ||
+        RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) != 1 ||
+        typeid(*exchange.lri.filter_atom) != typeid(RI::Filter_Atom<TA, TAC>) ||
+        typeid(*exchange.lri.parallel) != typeid(RI::Parallel_LRI_Equally<int, int, 3, Tdata>))
+    {
+        return false;
+    }
+    ModuleBase::timer::start("Exx_LRI_Interface", "try_exx_force_stress");
+    const std::array<std::string, 5> names = {"", "", "0", "", ""};
+    RI::GPU_Data::ExxGradient<int, int, 3, Tdata>{exchange, names, true}.evaluate(true, true);
+    // Single spin channel. The same spin degeneracy and unit conversions
+    // as in Exx_LRI::cal_exx_force and Exx_LRI::cal_exx_stress apply.
+    this->get_force().create(ucell.nat, 3);
+    this->get_stress().create(3, 3);
+    const double scale = 4.0 / ucell.omega * ucell.lat0;
+    for (int a = 0; a < 3; ++a)
+    {
+        for (const std::pair<const TA, Tdata> &item : exchange.force[a])
+        {
+            this->get_force()(item.first, a) = -4.0 * std::real(item.second);
+        }
+        for (int b = 0; b < 3; ++b)
+        {
+            this->get_stress()(a, b) = scale * std::real(exchange.stress(a, b));
+        }
+    }
+    this->flag_finish.force = true;
+    this->flag_finish.stress = true;
+    ModuleBase::timer::end("Exx_LRI_Interface", "try_exx_force_stress");
+    return true;
+#else
+    return false;
+#endif
+}
+
 template<typename T, typename Tdata>
 void Exx_LRI_Interface<T, Tdata>::cal_exx_force(const int& nat)
 {
@@ -231,6 +277,29 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
     }
     std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> density = RI_2D_Comm::split_m2D_ktoR<Tdata>(
         ucell, *this->exx_ptr->p_kv, matrices, pv.para_2d(), nspin, this->exx_spacegroup_symmetry);
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+    if (nspin == 1 && mix_density && source_A == nullptr && !this->exx_spacegroup_symmetry &&
+        !this->exx_ptr->get_info_ri().unfold_hybrid_images &&
+        this->exx_ptr->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
+        RI::MPI_Wrapper::mpi_get_size(this->exx_ptr->exx_lri.mpi_comm) == 1 &&
+        RI_2D_Comm::detail::time_reversal_density(*this->exx_ptr->p_kv, matrices))
+    {
+        // The paired contributions are already real. Remove roundoff from
+        // the self-inverse k points before screening and dispatch in LibRI.
+        for (std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>> &row : density.at(0))
+        {
+            for (std::pair<const TAC, RI::Tensor<Tdata>> &block : row.second)
+            {
+                Tdata *values = block.second.ptr();
+                const size_t count = block.second.shape.get_shape_all();
+                for (size_t i = 0; i < count; ++i)
+                {
+                    values[i] = std::real(values[i]);
+                }
+            }
+        }
+    }
+#endif
     if (source_A == nullptr)
     {
         if (this->exx_ptr->get_info_ri().unfold_hybrid_images)

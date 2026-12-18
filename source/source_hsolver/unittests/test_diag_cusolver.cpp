@@ -85,6 +85,48 @@ TEST(CusolverRetainedDm, FractionalSignedWeightsAfterHostMaterialization)
     check_retained_density(false);
 }
 
+TEST(CusolverWorkspace, ComplexSweepReloadsMatricesAndResizes)
+{
+    using Scalar = std::complex<double>;
+    Diag_Cusolver_gvd solver;
+    int step = 0;
+    for (const int n : {5, 5, 9, 5})
+    {
+        ++step;
+        std::vector<Scalar> h(n * n);
+        std::vector<Scalar> s(n * n);
+        for (int i = 0; i < n; ++i)
+        {
+            h[i * n + i] = i + step;
+            s[i * n + i] = 1.0 + 0.01 * step;
+            if (i > 0)
+            {
+                h[i * n + i - 1] = Scalar(0.1, 0.02 * step);
+                h[(i - 1) * n + i] = std::conj(h[i * n + i - 1]);
+            }
+        }
+        const int bands = n - 1;
+        std::vector<double> eigenvalues(bands);
+        std::vector<Scalar> vectors(n * bands);
+        solver.solve_full(n, bands, h.data(), s.data(), eigenvalues.data(), vectors.data());
+        for (int b = 0; b < bands; ++b)
+        {
+            double norm = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                Scalar residual = 0;
+                for (int j = 0; j < n; ++j)
+                {
+                    residual += (h[j * n + i] - eigenvalues[b] * s[j * n + i]) * vectors[b * n + j];
+                }
+                EXPECT_LT(std::abs(residual), 1e-11);
+                norm += std::norm(vectors[b * n + i]) * s[i * n + i].real();
+            }
+            EXPECT_NEAR(norm, 1.0, 1e-11);
+        }
+    }
+}
+
 #if CUDART_VERSION >= 10010
 TEST(CusolverRetainedDm, SubsetFractionalSignedWeightsAfterHostMaterialization)
 {

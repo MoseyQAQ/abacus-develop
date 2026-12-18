@@ -21,8 +21,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <string>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -32,6 +33,66 @@ namespace RI_2D_Comm
 {
 namespace detail
 {
+// A time-reversal reduced mesh has pairs {k,-k} and singletons with 2k=G.
+// Check the singleton matrices before using D(R) = D(R)*. Even on this mesh
+// a state that breaks time reversal must retain the complex contraction.
+template <typename T>
+bool real_at_invariant_k(const ModuleBase::Vector3<double> &k, const std::vector<T> &matrix)
+{
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (const double x : {k.x, k.y, k.z})
+    {
+        if (!(std::abs(2 * x - std::round(2 * x)) <= 16 * eps))
+        {
+            return false;
+        }
+    }
+    double scale = 0;
+    double residual = 0;
+    for (const T &value : matrix)
+    {
+        if (!std::isfinite(std::real(value)) || !std::isfinite(std::imag(value)))
+        {
+            return false;
+        }
+        scale = std::max(scale, std::abs(std::real(value)));
+        residual = std::max(residual, std::abs(std::imag(value)));
+    }
+    // Roundoff in a sum over at most sqrt(matrix.size()) occupied orbitals.
+    return residual <= 4 * eps * std::sqrt(matrix.size()) * scale;
+}
+
+template <typename T>
+bool time_reversal_density(const K_Vectors &mesh, const std::vector<const std::vector<T> *> &matrices)
+{
+    const int full = mesh.get_nkstot_nospin();
+    const int count = mesh.get_nks();
+    if (full <= count || matrices.size() != static_cast<size_t>(count) || mesh.kvec_d.size() < matrices.size() ||
+        mesh.wk.size() < matrices.size())
+    {
+        return false;
+    }
+    int covered = 0;
+    for (int ik = 0; ik < count; ++ik)
+    {
+        const double weight = 0.5 * mesh.wk[ik] * full;
+        const double tolerance = 16 * std::numeric_limits<double>::epsilon() * full;
+        if (std::abs(weight - 2) <= tolerance)
+        {
+            covered += 2;
+        }
+        else if (std::abs(weight - 1) <= tolerance && real_at_invariant_k(mesh.kvec_d[ik], *matrices[ik]))
+        {
+            ++covered;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return covered == full;
+}
+
 // 在一组 R 上同时计算 sum_k exp(-ikR) D(k)，不为每个 (k,R) 复制密度矩阵。
 // 时间反演配对项取实部，未配对项保留完整复数。两组独立累加。
 template <typename T>

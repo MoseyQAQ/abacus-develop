@@ -1,13 +1,14 @@
 // 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
 // 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
-#include <RI/physics/Exx.h>
 #include "source_lcao/module_ri/exx_tiles.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
+#include <RI/physics/Exx.h>
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 using Scalar = std::complex<double>;
@@ -67,35 +68,99 @@ void check(bool real_geometry, bool real_density)
     exx.set_dVs(dv,0);
     exx.set_dCRs(dcr,0);
     exx.set_dVRs(dvr,0);
-    const auto evaluate = [&](RI::LRI_Cal_Mode mode) {
+    const auto evaluate = [&](RI::LRI_Cal_Mode mode, bool joint)
+    {
         exx.lri.cal_mode = mode;
         exx.cal_Hs();
-        exx.cal_force();
-        exx.cal_stress();
+        if (joint)
+        {
+            const std::array<std::string, 5> names{};
+            RI::GPU_Data::ExxGradient<int, int, 3, Scalar>{exx, names, true}.evaluate(true, true);
+        }
+        else
+        {
+            exx.cal_force();
+            exx.cal_stress();
+        }
         std::vector<Scalar> values{exx.energy};
         for (const auto& row : exx.Hs)
             for (const auto& pair : row.second)
                 values.insert(values.end(),pair.second.ptr(),pair.second.ptr()+pair.second.data->size());
         for (int a = 0; a < 3; ++a)
         {
-            for (int i = 0; i < 2; ++i) values.push_back(exx.force[a].at(i));
-            for (int b = 0; b < 3; ++b) values.push_back(exx.stress(a,b));
+            for (int i = 0; i < 2; ++i)
+            {
+                values.push_back(exx.force[a].at(i));
+            }
+            for (int b = 0; b < 3; ++b)
+            {
+                values.push_back(exx.stress(a, b));
+            }
         }
         return values;
     };
-    const auto cpu = evaluate(RI::LRI_Cal_Mode::CPU);
-    const auto gpu = evaluate(RI::LRI_Cal_Mode::GPU);
-    if (cpu.size() != gpu.size()) throw std::runtime_error("EXX block count mismatch");
+    const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, false);
+    const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    if (cpu.size() != gpu.size() || cpu.size() != joint.size())
+    {
+        throw std::runtime_error("EXX block count mismatch");
+    }
     double error = 0;
     for (size_t n = 0; n < cpu.size(); ++n)
     {
         const double diff = std::abs(cpu[n] - gpu[n]);
-        if (!std::isfinite(diff)) throw std::runtime_error("Nonfinite EXX value");
-        error = std::max(error,diff);
+        const double joint_diff = std::abs(cpu[n] - joint[n]);
+        if (!std::isfinite(diff) || !std::isfinite(joint_diff))
+        {
+            throw std::runtime_error("Nonfinite EXX value");
+        }
+        error = std::max(error, std::max(diff, joint_diff));
     }
     std::cout << "real_geometry=" << real_geometry << " real_density=" << real_density
               << " entries=" << cpu.size() << " max_error=" << error << std::endl;
     if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
+}
+
+// 单进程仍要执行两类筛选，并保持收发张量的存储相互独立。
+void check_local_exchange()
+{
+    const Exchange::TAC home{0, {0, 0, 0}};
+    const Exchange::TAC image{0, {1, 0, 0}};
+    const Exchange::TAC other{1, {0, 0, 0}};
+    Map input;
+    input[0][home] = Tensor({1, 1});
+    input[0][home].ptr()[0] = Scalar(0.25, -0.5);
+    input[0][image] = input[0][home];
+    input[0][other] = input[0][home];
+    input[1][home] = input[0][home];
+    const std::set<int> atoms{0};
+    const std::set<Exchange::TAC> keys{home};
+    const Map exact = RI::Communicate_Tensors_Map_Judge::comm_map2(MPI_COMM_WORLD, input, atoms, keys);
+    const Map periodic = RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD, input, atoms, atoms);
+    input[0][home].ptr()[0] = 0;
+    if (exact.size() != 1 || periodic.size() != 1 || exact.at(0).size() != 1 || periodic.at(0).size() != 2 ||
+        exact.at(0).at(home).ptr()[0] != Scalar(0.25, -0.5) || periodic.at(0).at(image).ptr()[0] != Scalar(0.25, -0.5))
+    {
+        throw std::runtime_error("Incorrect single-rank tensor selection");
+    }
+}
+
+void check_time_reversal()
+{
+    using RI_2D_Comm::detail::real_at_invariant_k;
+    const ModuleBase::Vector3<double> boundary(0.5, -0.5, 0.0);
+    const ModuleBase::Vector3<double> interior(0.25, 0.0, 0.0);
+    std::vector<Scalar> matrix(4, Scalar(1.0, 1e-16));
+    if (!real_at_invariant_k(boundary, matrix) || real_at_invariant_k(interior, matrix))
+    {
+        throw std::runtime_error("Incorrect invariant k point");
+    }
+    matrix[1] = Scalar(0.25, 1e-12);
+    if (real_at_invariant_k(boundary, matrix))
+    {
+        throw std::runtime_error("Complex density lost");
+    }
 }
 
 // 覆盖多个 k 面板、BLAS 步长、尾块和非零初值。
@@ -204,6 +269,8 @@ int main(int argc, char **argv)
 {
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
+    check_local_exchange();
+    check_time_reversal();
     check_tiles(1);
     check_tiles(2);
     check_transform(17, 131, 11);

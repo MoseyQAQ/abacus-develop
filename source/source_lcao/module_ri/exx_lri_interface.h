@@ -135,6 +135,9 @@ public:
     /// @brief: in cal_exx_force: Exx_LRI::cal_exx_force()
     void cal_exx_force(const int& nat);
 
+    /// Returns false if separate force and stress contractions are needed.
+    bool try_exx_force_stress(const UnitCell &ucell);
+
     /// @brief: in cal_exx_stress: Exx_LRI::cal_exx_stress()
     void cal_exx_stress(const double& omega, const double& lat0);
 
