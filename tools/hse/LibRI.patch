@@ -65,7 +65,15 @@
  
  #include <omp.h>
  
-@@ -55,6 +59,21 @@
+@@ -45,7 +49,6 @@
+ 	const LRI_Cal_Tools<TA,TC,Tdata> tools(this->period, this->data_pool, this->data_ab_name);
+ 
+ 	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_a_transpose, Ds_b_transpose;
+-	std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
+ 
+ 	#ifdef __MKL_RI
+ 	const std::size_t mkl_threads = mkl_get_max_threads();
+@@ -55,6 +58,32 @@
  	GPU_Backend::Context gpu_context(this->mpi_comm);
  	GPU_Backend::Queue &queue = gpu_context.queue();
  
@@ -75,12 +83,23 @@
 +        return t == Tag::a0b0_a1b1 || t == Tag::a0b0_a1b2 ||
 +               t == Tag::a0b0_a2b1 || t == Tag::a0b0_a2b2;
 +    });
-+    if (exchange && MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
++    const bool sparse = exchange && MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
 +        typeid(*this->filter_atom) == typeid(Filter_Atom<TA,TAC>) &&
-+        typeid(*this->parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
++        typeid(*this->parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>);
++    // Avoid creating a full complex transpose before the real specialization.
++    const bool real_done = sparse && labels.size() == 4 &&
++        labels[0] == Tag::a0b0_a1b1 && labels[1] == Tag::a0b0_a1b2 &&
++        labels[2] == Tag::a0b0_a2b1 && labels[3] == Tag::a0b0_a2b2 &&
++        GPU_Data::try_real_exx(this->period, data_wrapper, Ds_result, fac_add_Ds, queue);
++    if (!real_done)
++#endif
++        std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
++#ifdef __DDLA_RI
++    if (sparse)
 +    {
-+        GPU_Data::run_sparse_exx(labels, this->period, data_wrapper, Ds_a_transpose,
-+                                 Ds_b_transpose, Ds_result, fac_add_Ds, queue);
++        if (!real_done)
++            GPU_Data::run_sparse_exx(labels, this->period, data_wrapper, Ds_a_transpose,
++                                     Ds_b_transpose, Ds_result, fac_add_Ds, queue);
 +    }
 +    else
 +#endif
@@ -89,7 +108,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,950 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -119,8 +138,11 @@
 +    std::size_t count = 0;
 +    GPU_Backend::Queue queue;
 +    T* device = nullptr;
++    const TensorBuffer* parent;
 +public:
-+    explicit TensorBuffer(GPU_Backend::Queue q) : queue(q) {}
++    explicit TensorBuffer(GPU_Backend::Queue q, const TensorBuffer* shared = nullptr)
++        : queue(q), parent(shared) {}
++    std::size_t bytes() const { return count * sizeof(T); }
 +    TensorBuffer(const TensorBuffer&) = delete;
 +    TensorBuffer& operator=(const TensorBuffer&) = delete;
 +    ~TensorBuffer() { GPU_Backend::free(device, queue); }
@@ -164,8 +186,68 @@
 +        flush();
 +    }
 +
-+    T* operator()(const Mat& t) const { return device + offsets.at(t.ptr()); }
++    T* operator()(const Mat& t) const
++    {
++        if (!parent) return device + offsets.at(t.ptr());
++        const auto it = offsets.find(t.ptr());
++        return it == offsets.end() ? (*parent)(t) : device + it->second;
++    }
 +};
++
++// Keep one orientation of C resident. For crossed terms only the current
++// left centres need the other orientation. Never split an individual sum.
++template<class T, class Blocks, class First, class Cross, class Last>
++void with_orientations(GPU_Backend::Queue queue, const Blocks& c, const Blocks& ct,
++                       std::initializer_list<const Blocks*> shared,
++                       First first, Cross cross, Last last)
++{
++#ifdef RI_TEST_EXX_STREAM
++    constexpr std::size_t resident_limit = 0;
++    constexpr std::size_t row_limit = 1;
++#else
++    constexpr std::size_t resident_limit = 8ul << 30;
++    constexpr std::size_t row_limit = 512ul << 20;
++#endif
++    {
++        TensorBuffer<T> data(queue);
++        data.append(c);
++        const std::size_t c_bytes = data.bytes();
++        for (const auto* blocks : shared) data.append(*blocks);
++        if (data.bytes() + c_bytes <= resident_limit)
++        {
++            data.append(ct);
++            data.upload();
++            first(data);
++            cross(data, ct);
++            last(data);
++            return;
++        }
++        data.upload();
++        first(data);
++        auto it = ct.begin();
++        while (it != ct.end())
++        {
++            const auto begin = it;
++            std::size_t bytes = 0;
++            do
++            {
++                for (const auto& item : it->second)
++                    bytes += item.second.shape.get_shape_all() * sizeof(T);
++                ++it;
++            } while (it != ct.end() && bytes < row_limit);
++            const Blocks rows(begin, it);
++            TensorBuffer<T> part(queue, &data);
++            part.append(rows);
++            part.upload();
++            cross(part, rows);
++        }
++    }
++    TensorBuffer<T> data(queue);
++    data.append(ct);
++    for (const auto* blocks : shared) data.append(*blocks);
++    data.upload();
++    last(data);
++}
 +
 +template<class T>
 +struct Pointers
@@ -911,19 +993,19 @@
 +    Blocks c, v, d, h;
 +    if (!unpack_real(D,d) || !unpack_real(C,c) || !unpack_real(V,v)) return false;
 +    const auto ct = LRI_Cal_Aux::cal_Ds_transpose(c);
-+    TensorBuffer<Real> data(queue);
-+    data.append(c);
-+    data.append(ct);
-+    data.append(v);
-+    data.append(d);
-+    data.upload();
-+    const Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-+    const Engine mixed{period, queue, data, ct, c, v, d, h, Real(1)};
-+    const Engine last{period, queue, data, ct, ct, v, d, h, Real(1)};
-+    first.diagonal(true);
-+    mixed.crossed(true);
-+    mixed.crossed(false);
-+    last.diagonal(false);
++    using Buffer = TensorBuffer<Real>;
++    with_orientations<Real>(queue, c, ct, {&v, &d},
++        [&](const Buffer& data) {
++            Engine{period, queue, data, c, c, v, d, h, Real(1)}.diagonal(true);
++        },
++        [&](const Buffer& data, const Blocks& rows) {
++            const Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
++            mixed.crossed(true);
++            mixed.crossed(false);
++        },
++        [&](const Buffer& data) {
++            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
++        });
 +    for (const auto& row : h)
 +        for (const auto& item : row.second)
 +        {
@@ -951,10 +1033,6 @@
 +        if (label == Tag::a0b0_a2b1) return Block::a2b1;
 +        return Block::a2b2;
 +    };
-+    if (labels.size() == 4 && labels[0] == Tag::a0b0_a1b1 && labels[1] == Tag::a0b0_a1b2 &&
-+        labels[2] == Tag::a0b0_a2b1 && labels[3] == Tag::a0b0_a2b2 &&
-+        try_real_exx(period, wrapper, result, factor, queue))
-+        return;
 +    TensorBuffer<T> data(queue);
 +    const auto& a = wrapper(Block::a).Ds_ab;
 +    const auto& b = wrapper(Block::b).Ds_ab;
@@ -1042,7 +1120,7 @@
  	for(std::size_t ipos0=0; ipos0<Npos; ++ipos0)
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,229 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1160,17 +1238,7 @@
 +        const Blocks Y = orient(Y0, false, true);
 +        GPU_Backend::Context context(exx.mpi_comm);
 +        const auto queue = context.queue();
-+        TensorBuffer<U> data(queue);
-+        data.append(C);
-+        data.append(Ct);
-+        data.append(X);
-+        data.append(Y);
-+        data.upload();
 +        Blocks unused;
-+        const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, U(1)};
-+        const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, U(1)};
-+        const Engine xb{exx.period, queue, data, Ct, C, support, X, unused, U(1)};
-+        const Engine yb{exx.period, queue, data, Ct, C, support, Y, unused, U(1)};
 +        const auto accumulate = [&](const TA& i, const Key& j, const Mat& g,
 +                                    bool left, bool right, bool strain) {
 +            const Tensor<T> coeff = expand(g);
@@ -1191,13 +1259,26 @@
 +                }
 +            }
 +        };
-+        if (stress)
-+            y.gradient_v(x, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,false,true); });
-+        if (force)
-+            x.gradient_v(y, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,true,true,false); });
-+        xb.gradient_v(yb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,force,false,true); });
-+        if (force)
-+            yb.gradient_v(xb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,true,false); });
++        using Buffer = TensorBuffer<U>;
++        // Here the diagonal needs Ct rather than C. Finish it after
++        // streaming the left Ct rows for the two mixed contractions.
++        with_orientations<U>(queue, C, Ct, {&X, &Y},
++            [](const Buffer&) {},
++            [&](const Buffer& data, const Blocks& rows) {
++                const Engine xb{exx.period, queue, data, rows, C, support, X, unused, U(1)};
++                const Engine yb{exx.period, queue, data, rows, C, support, Y, unused, U(1)};
++                xb.gradient_v(yb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,force,false,true); });
++                if (force)
++                    yb.gradient_v(xb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,true,false); });
++            },
++            [&](const Buffer& data) {
++                const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, U(1)};
++                const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, U(1)};
++                if (stress)
++                    y.gradient_v(x, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,false,true); });
++                if (force)
++                    x.gradient_v(y, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,true,true,false); });
++            });
 +    }
 +
 +    void run() const

@@ -1,5 +1,7 @@
 // 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
 // 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
+// 小矩阵也强制逐行上传，覆盖显存分批路径。
+#define RI_TEST_EXX_STREAM
 #include "source_lcao/module_ri/exx_tiles.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
