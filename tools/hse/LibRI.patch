@@ -109,7 +109,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1080 @@
+@@ -0,0 +1,1077 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -357,7 +357,7 @@
 +            if (attempted || touched.empty()) return values != nullptr;
 +            attempted = true;
 +            const std::size_t count = orbitals*orbitals*cells;
-+            if (ExxTiles::available_memory() < count*sizeof(T) + (3ul << 30)) return false;
++            if (ExxTiles::available_memory() < count*sizeof(T) + (2ul << 30)) return false;
 +            GPU_Backend::allocate(&values, count, queue);
 +            GPU_Backend::memset(values,0,count*sizeof(T),queue);
 +            return true;
@@ -1112,31 +1112,28 @@
 +    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
 +    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    using Buffer = TensorBuffer<Real>;
-+#ifdef __CUDA
-+    typename Engine::PanelSum sum(queue,period,c);
-+#endif
 +    with_orientations<Real>(queue, c, ct, {&v, &d},
 +        [&](const Buffer& data) {
 +            Engine first{period, queue, data, c, c, v, d, h, Real(1)};
 +#ifdef __CUDA
++            // Only the first diagonal produces large overlapping outputs.
++            // Release its accumulator before staging any transposed rows.
++            typename Engine::PanelSum sum(queue,period,c);
 +            first.sum = &sum;
 +#endif
 +            first.diagonal(true);
++#ifdef __CUDA
++            sum.download(h);
++#endif
 +        },
 +        [&](const Buffer& data, const Blocks& rows) {
 +            Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
-+#ifdef __CUDA
-+            mixed.sum = &sum;
-+#endif
 +            mixed.crossed(true);
 +            mixed.crossed(false);
 +        },
 +        [&](const Buffer& data) {
 +            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
 +        });
-+#ifdef __CUDA
-+    sum.download(h);
-+#endif
 +    for (const auto& row : h)
 +        for (const auto& item : row.second)
 +        {
