@@ -34,6 +34,34 @@ inline FILE* log_file()
     return file;
 }
 
+// 只在初始化各阶段边界采样。容器没有暴露作业 cgroup 时仍记录 RSS。
+inline void memory(const std::string& name)
+{
+    const double time = now();
+    unsigned long long current = 0;
+    unsigned long long rss = 0;
+    const char* path = std::getenv("HSE_PROBE_MEMORY");
+    if (path)
+    {
+        if (FILE* file = std::fopen(path,"r"))
+        {
+            if (std::fscanf(file,"%llu",&current) != 1) current = 0;
+            std::fclose(file);
+        }
+    }
+    if (FILE* file = std::fopen("/proc/self/status","r"))
+    {
+        char line[256];
+        while (std::fgets(line,sizeof(line),file))
+            if (std::sscanf(line,"VmRSS: %llu",&rss) == 1) break;
+        std::fclose(file);
+    }
+    static FILE* out = std::fopen((prefix()+"-memory.log").c_str(),"w");
+    if (!out) throw std::runtime_error("Cannot open probe memory log");
+    std::fprintf(out,"%s %.7f %llu %llu\n",name.c_str(),time,current,rss);
+    std::fflush(out);
+}
+
 // 异步线程的时间区间用于与主线程对齐，不能相加得到墙钟。
 inline void trace(const char* tag, int peer, double start, std::size_t bytes)
 {

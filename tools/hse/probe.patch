@@ -5,7 +5,39 @@
  //=======================
  // AUTHOR : Peize Lin
  // DATE :   2022-08-17
-@@ -421,6 +422,7 @@
+@@ -350,6 +351,7 @@
+     {
+         const std::string suffix = std::to_string(axis) + "_";
+         typename Pack::DerivativeCache shared;
++        HseProbe::memory(name+".compact_start"+std::to_string(axis));
+         pool.at(name + "s_" + suffix).compact_derivatives(shared);
+         if (stress)
+         {
+@@ -358,6 +360,7 @@
+                 pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+             }
+         }
++        HseProbe::memory(name+".compact_end"+std::to_string(axis));
+     }
+ }
+ #endif
+@@ -374,6 +377,7 @@
+     const bool prefilter = unique && multi;
+     for (int axis = 0; axis < 3; ++axis)
+     {
++        HseProbe::memory(name+".before"+std::to_string(axis));
+         Blocks& dm = gradients[axis];
+         const std::string suffix = std::to_string(axis) + "_";
+         const auto save = [&](const Blocks& data, double threshold, const std::string& key)
+@@ -411,6 +415,7 @@
+             }
+         }
+         dm.clear();
++        HseProbe::memory(name+".screen"+std::to_string(axis));
+     }
+ }
+ }
+@@ -421,6 +426,7 @@
  {
      ModuleBase::TITLE("Exx_LRI","cal_exx_ions");
      ModuleBase::timer::start("Exx_LRI", "cal_exx_ions");
@@ -13,7 +45,78 @@
  
      // init_radial_table_ions( cal_atom_centres_core(atom_pairs_core_origin), atom_pairs_core_origin );
  
-@@ -1174,6 +1176,8 @@
+@@ -578,7 +584,12 @@
+         {
+             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
+         }
++        HseProbe::memory("set_V.start");
++        {
++            HseProbe::Scope watch("set_V");
+         this->exx_lri.set_Vs(Vs, this->info.V_threshold);
++        }
++        HseProbe::memory("set_V.end");
+         Vs.clear();
+         progress.advance();
+     }
+@@ -644,29 +655,49 @@
+     }
+     // C generation is the last user of the raw integral caches. LibRI keeps
+     // the retained tensors alive through shared ownership or MPI copies.
++    HseProbe::memory("clear_cache.start");
++    {
++        HseProbe::Scope watch("clear_cache");
+     for (auto& object : this->exx_objs)
+     {
+         object.second.cv.clear_cache();
+     }
++    }
++    HseProbe::memory("clear_cache.end");
+     const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
+     if (multi && unique_c)
+     {
+         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
+     }
++HseProbe::memory("set_C.start");
++{
++    HseProbe::Scope watch("set_C");
+ #ifdef RI_DIRECT_GEOMETRY
+     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold))
+ #endif
+     {
+         this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+     }
++}
++HseProbe::memory("set_C.end");
+     Cs.clear();
+ #ifdef RI_COMPACT_STRESS
+     if ((!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+     {
+         auto& pool = this->exx_lri.lri.data_pool;
+         pool.at("Cs_").split_centres = split_centres;
++        HseProbe::memory("compact_C.start");
++        {
++            HseProbe::Scope watch("compact_C");
+         pool.at("Cs_").compact_geometry();
++        }
++        HseProbe::memory("compact_C.end");
++        HseProbe::memory("compact_V.start");
++        {
++            HseProbe::Scope watch("compact_V");
+         pool.at("Vs_").compact_geometry();
++        }
++        HseProbe::memory("compact_V.end");
+         if (cal_dCV && unique_v)
+         {
+             exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+@@ -693,6 +724,7 @@
+ #if defined(__GLIBC__)
+     malloc_trim(0);
+ #endif
++    HseProbe::memory("init.end");
+     progress.finish();
+     ModuleBase::timer::end("Exx_LRI", "cal_exx_ions");
+ }
+@@ -1179,6 +1211,8 @@
  {
      ModuleBase::TITLE("Exx_LRI","cal_exx_elec");
      ModuleBase::timer::start("Exx_LRI", "cal_exx_elec");
@@ -22,7 +125,7 @@
  #ifdef __GPU_RI
      if (exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
      {
-@@ -1205,7 +1209,9 @@
+@@ -1210,7 +1244,9 @@
      {
          const std::string suffix = ((PARAM.inp.cal_force || PARAM.inp.cal_stress) ? std::to_string(is) : "");
  
@@ -32,7 +135,7 @@
          this->exx_lri.cal_Hs({ "","",suffix });
  
          if (this->info.unfold_hybrid_images)
-@@ -1215,6 +1221,8 @@
+@@ -1220,6 +1256,8 @@
  
          if (!p_symrot)
          {
@@ -41,7 +144,7 @@
              bool distributed = false;
  #ifdef RI_REAL_BLOCK_REDUCTION
              if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
-@@ -1228,6 +1236,8 @@
+@@ -1233,6 +1271,8 @@
                  this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
                      this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
              }
@@ -87,7 +190,7 @@
  // ===================
  //  Author: Peize Lin
  //  date: 2022.06.02
-@@ -110,19 +111,27 @@
+@@ -111,19 +112,27 @@
          // Drop the previous screened view and derived blocks before overwriting
          // the full density. Retain unfiltered values for energy and derivatives.
          auto& full = this->post_2D.saves[key];
@@ -115,7 +218,7 @@
      }
      else
      {
-@@ -306,6 +315,7 @@
+@@ -307,6 +316,7 @@
  		this->Hs);
  
      const std::string key = "Ds_"+save_names_suffix[2];

@@ -1209,17 +1209,18 @@
 +#endif
 --- a/include/RI/physics/Exx.hpp
 +++ b/include/RI/physics/Exx.hpp
-@@ -13,4 +13,9 @@
+@@ -13,4 +13,10 @@
  
  #include <cassert>
 +#include "source_lcao/module_ri/exx_progress.h"
 +#include "../comm/Real_Block_Reduce.h"
++#include "../comm/Geometry_Rows.h"
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
 +#include "Exx_Gradient.h"
 +#endif
  
  namespace RI
-@@ -24,4 +29,7 @@
+@@ -24,4 +30,7 @@
  	const std::array<Tcell,Ndim> &period_in)
  {
 +    const auto previous = this->lri.data_pool.find("Cs_");
@@ -1227,7 +1228,7 @@
 +        this->post_2D.saves.clear();
  	this->mpi_comm = mpi_comm_in;
  	this->atoms_pos = atoms_pos_in;
-@@ -95,14 +103,33 @@
+@@ -95,14 +104,33 @@
  	const std::string &save_name_suffix)
  {
 -	this->lri.set_tensors_map2(
@@ -1271,7 +1272,7 @@
 +    this->flag_finish.Ds_delta = false;
  }
  template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
-@@ -279,8 +306,12 @@
+@@ -279,8 +307,12 @@
  		this->Hs);
  
 -	//if()
@@ -1288,7 +1289,7 @@
 +        this->energy = this->post_2D.cal_energy(density, this->post_2D.set_tensors_map2(this->Hs));
  
  	if(!this->flag_save_result.Hs)
-@@ -288,4 +319,19 @@
+@@ -288,4 +320,19 @@
  }
  
 +// Restore the original LibRI distribution for a backend change or a
@@ -1308,7 +1309,7 @@
 +
  template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
  void Exx<TA,Tcell,Ndim,Tdata>::cal_force(
-@@ -298,4 +344,22 @@
+@@ -298,4 +345,22 @@
  	assert(this->flag_finish.dCs);
  	assert(this->flag_finish.dVs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1331,49 +1332,49 @@
 +
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
-@@ -317,4 +381,5 @@
+@@ -317,4 +382,5 @@
  				this->dHs[ipos][0],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -323,4 +388,5 @@
+@@ -323,4 +389,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -332,4 +398,5 @@
+@@ -332,4 +399,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -356,4 +423,5 @@
+@@ -356,4 +424,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -365,4 +433,5 @@
+@@ -365,4 +434,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -371,4 +440,5 @@
+@@ -371,4 +441,5 @@
  				this->dHs[ipos][1],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -388,4 +458,5 @@
+@@ -388,4 +459,5 @@
  		this->force[ipos] = this->post_2D.reduce_force(force_ipos);
  	} // end for(ipos)
 +    progress.finish();
  }
  
-@@ -402,6 +473,27 @@
+@@ -402,6 +474,27 @@
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1402,25 +1403,25 @@
 +    this->stress = Tensor<Tdata>({Npos, Npos});
  
  	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
-@@ -420,4 +512,5 @@
+@@ -420,4 +513,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -429,4 +522,5 @@
+@@ -429,4 +523,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -438,4 +532,5 @@
+@@ -438,4 +533,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->stress(ipos0,ipos1) = post_2D.cal_energy(
-@@ -446,5 +541,6 @@
+@@ -446,5 +542,6 @@
  				this->dHRs[ipos0][ipos1].clear();
  		}
 +    progress.finish();
@@ -2148,6 +2149,215 @@
 +    judge.s1 = std::get<1>(required);
 +    const auto keep = [&](int a, const Key& key) { return judge.judge(std::make_tuple(a,key)); };
 +    return reduce(comm,local,output,atoms,period,keep);
++}
++}
++}
++#endif
+--- a/include/RI/comm/Geometry_Rows.h
++++ b/include/RI/comm/Geometry_Rows.h
+@@ -0,0 +1,206 @@
++#ifndef RI_DIRECT_GEOMETRY_H
++#define RI_DIRECT_GEOMETRY_H
++#define RI_DIRECT_GEOMETRY
++
++#include "Real_Block_Reduce.h"
++#include "../global/Array_Operator.h"
++#include "../ri/Label.h"
++#include <set>
++
++namespace RI
++{
++namespace MPI_Wrapper
++{
++inline void broadcast_geometry(double* data, int count, int root, MPI_Comm comm)
++{
++    if (MPI_Bcast(data,count,MPI_DOUBLE,root,comm) != MPI_SUCCESS)
++        throw std::runtime_error("LibRI geometry broadcast failed");
++}
++}
++
++namespace GeometryRows
++{
++using RealBlock::Cell;
++using RealBlock::Key;
++using RealBlock::Map;
++using RealBlock::Matrix;
++using RealBlock::Scalar;
++
++struct Piece
++{
++    Scalar* data;
++    std::size_t length;
++    std::size_t offset;
++};
++
++// Only the other rank needs the payload. Both ranks traverse identical
++// ordered rows, including when one owner has no surviving blocks.
++inline void transfer(MPI_Comm comm, Map& full, std::size_t capacity)
++{
++    const int rank = MPI_Wrapper::mpi_get_rank(comm);
++    std::vector<double> buffer(capacity);
++    std::vector<Piece> pieces;
++    for (int owner = 0; owner < 2; ++owner)
++    {
++        std::size_t used = 0;
++        const auto flush = [&]() {
++            if (!used) return;
++            if (rank == owner)
++            {
++                #pragma omp parallel for schedule(static)
++                for (std::size_t i = 0; i < pieces.size(); ++i)
++                {
++                    const auto& part = pieces[i];
++                    for (std::size_t k = 0; k < part.length; ++k)
++                        buffer[part.offset+k] = part.data[k].real();
++                }
++            }
++            MPI_Wrapper::broadcast_geometry(buffer.data(),int(used),owner,comm);
++            if (rank != owner)
++            {
++                #pragma omp parallel for schedule(static)
++                for (std::size_t i = 0; i < pieces.size(); ++i)
++                {
++                    const auto& part = pieces[i];
++                    for (std::size_t k = 0; k < part.length; ++k)
++                        part.data[k] = buffer[part.offset+k];
++                }
++            }
++            used = 0;
++            pieces.clear();
++        };
++        for (auto& row : full)
++        {
++            if (row.first % 2 != owner) continue;
++            for (auto& entry : row.second)
++            {
++                auto& t = entry.second;
++                std::size_t start = 0;
++                while (start < t.data->size())
++                {
++                    const std::size_t n = std::min(capacity-used,t.data->size()-start);
++                    pieces.push_back({t.ptr()+start,n,used});
++                    used += n;
++                    start += n;
++                    if (used == capacity) flush();
++                }
++            }
++        }
++        flush();
++    }
++}
++
++inline bool match(std::size_t& previous, std::size_t value)
++{
++    if (!previous) previous = value;
++    return previous == value;
++}
++
++template<class Exchange, class Other>
++bool install(Exchange&, const Other&, double) { return false; }
++
++// Input has already passed the ABACUS prefilter for distinct images.
++// No state is committed until both ranks accept the layout and data.
++template<class Exchange>
++bool install(Exchange& exx, const Map& local, double threshold)
++{
++    const MPI_Comm comm = exx.mpi_comm;
++    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
++    const int rank = MPI_Wrapper::mpi_get_rank(comm);
++    const std::size_t limit = 4*1024*1024;
++    const int atoms = exx.atoms_pos.size() <= limit ? int(exx.atoms_pos.size()) : 0;
++    const Cell& period = exx.period;
++    int layout[] = {atoms,period[0],period[1],period[2]};
++    MPI_Wrapper::allreduce_in_place(layout,4,MPI_MAX,comm);
++    int valid = atoms > 0 && layout[0] == atoms;
++    std::size_t columns = atoms;
++    for (int k = 0; k < 3; ++k)
++    {
++        if (period[k] < 1 || period[k] != layout[k+1] || columns > limit/period[k]) valid = 0;
++        else columns *= period[k];
++    }
++    if (columns*atoms > limit) valid = 0;
++    const auto& lists = exx.lri.parallel->list_A;
++    const auto it = lists.find(Label::Aab_Aab::a01b01_a01b01);
++    if (it == lists.end()) valid = 0;
++    else
++    {
++        // The original a-label predicate alone must select the whole map.
++        const auto& rows = it->second.a01;
++        const auto& keys = it->second.a2;
++        std::set<int> sources(rows.begin(),rows.end());
++        std::set<Key> targets(keys.begin(),keys.end());
++        if (sources.size() != std::size_t(atoms) || targets.size() != columns) valid = 0;
++        for (int a : sources) if (a < 0 || a >= atoms) valid = 0;
++        std::size_t col = 0;
++        for (const Key& key : targets) if (!RealBlock::encode(key,period,atoms,col)) valid = 0;
++    }
++    for (const auto& row : local)
++        if (row.first < 0 || row.first >= atoms || row.first % 2 != rank) valid = 0;
++    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
++    if (!valid) return false;
++
++    // The owner is determined by the row. MAX merges disjoint descriptors
++    // only, never the integral values. Zero shape denotes a missing block.
++    using namespace Array_Operator;
++    std::vector<unsigned> dims(3*columns*atoms,0);
++    Map full;
++    for (const auto& row : local)
++        for (const auto& entry : row.second)
++        {
++            const Matrix& t = entry.second;
++            const Key key{entry.first.first,entry.first.second % period};
++            std::size_t col = 0;
++            if (!RealBlock::encode(key,period,atoms,col) || t.shape.size() != 3 || !t.data ||
++                !t.shape[0] || !t.shape[1] || !t.shape[2] || t.shape[0] > 65535 ||
++                t.shape[1] > 65535 || t.shape[2] > 65535 || t.shape.get_shape_all() != t.data->size() ||
++                !full[row.first].emplace(key,t).second)
++            {
++                valid = 0;
++                continue;
++            }
++            auto* shape = dims.data()+3*(row.first*columns+col);
++            std::copy_n(t.shape.begin(),3,shape);
++        }
++    #pragma omp parallel for schedule(dynamic) reduction(&:valid)
++    for (int a = rank; a < atoms; a += 2)
++    {
++        const auto found = local.find(a);
++        if (found == local.end()) continue;
++        for (const auto& entry : found->second)
++            if (!entry.second.data || !RealBlock::real(entry.second)) valid = 0;
++    }
++    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
++    if (!valid) return false;
++    MPI_Wrapper::allreduce_in_place(dims.data(),int(dims.size()),MPI_MAX,comm);
++
++    std::vector<std::size_t> aux(atoms);
++    std::vector<std::size_t> orbitals(atoms);
++    std::size_t total = 0;
++    for (int a = 0; a < atoms; ++a)
++        for (std::size_t col = 0; col < columns; ++col)
++        {
++            const unsigned* shape = dims.data()+3*(a*columns+col);
++            if (!shape[0]) continue;
++            const Key key = RealBlock::decode(col,period);
++            if (!match(aux[a],shape[0]) || !match(orbitals[a],shape[1]) ||
++                !match(orbitals[key.first],shape[2])) return false;
++            const Shape_Vector sizes{shape[0],shape[1],shape[2]};
++            total += sizes.get_shape_all();
++            if (a%2 != rank) full[a].emplace(key,Matrix(sizes));
++        }
++#ifdef RI_TEST_EXX_STREAM
++    const std::size_t capacity = 7;
++#else
++    const std::size_t capacity = (64ul << 20)/sizeof(double);
++#endif
++    transfer(comm,full,std::min(total,capacity));
++    const std::vector<Label::ab> labels{Label::ab::a,Label::ab::b};
++    exx.lri.set_tensors_map2(full,labels,{{"flag_period",false},{"flag_comm",false},
++                                        {"threshold_filter",threshold}},"Cs_");
++    exx.flag_finish.Cs = true;
++    return true;
 +}
 +}
 +}

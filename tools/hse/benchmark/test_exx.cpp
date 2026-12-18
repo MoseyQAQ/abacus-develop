@@ -135,6 +135,54 @@ void check_hamiltonian(int rank)
     verify(all,all,false);
 }
 
+void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
+{
+    const auto verify = [&](const Map& local, bool fast) {
+        exx.set_Cs(local,0.0);
+        const auto& old_pack = exx.lri.data_pool.at("Cs_");
+        const Map reference = old_pack.Ds_ab;
+        const auto index = old_pack.index_Ds_ab;
+        const bool used = RI::GeometryRows::install(exx,local,0.0);
+        if (used != fast) throw std::runtime_error("Wrong C exchange path");
+        const auto& pack = exx.lri.data_pool.at("Cs_");
+        require_same_blocks(reference,pack.Ds_ab);
+        if (pack.index_Ds_ab != index || !exx.flag_finish.Cs)
+            throw std::runtime_error("C index changed");
+    };
+    Map local{{rank,c.at(rank)}};
+    if (real)
+    {
+        Map one_side;
+        one_side[rank];
+        if (!rank) one_side = local;
+        verify(one_side,true);
+        Map conflict = local;
+        if (rank == 1) conflict[0] = c.at(0);
+        verify(conflict,false);
+        const Exchange::TAC folded{0,{3,0,0}};
+        Map images;
+        Tensor t({4,2,2});
+        t.ptr()[13] = 0.25;
+        if (!rank) images[0][folded] = t;
+        verify(images,true);
+        if (!rank) images[0][{0,{0,0,0}}] = t;
+        verify(images,false);
+        if (!rank) t.ptr()[13] = Scalar(0,0.5);
+        if (!rank) images[0].erase({0,{0,0,0}});
+        verify(images,false);
+        if (!rank) images[0][folded] = Tensor({4,2});
+        if (RI::GeometryRows::install(exx,images,0))
+            throw std::runtime_error("Invalid C dimensions accepted");
+        auto& layout = exx.lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
+        const auto backup = layout.a2;
+        if (!rank) layout.a2.clear();
+        if (RI::GeometryRows::install(exx,local,0))
+            throw std::runtime_error("Incomplete C receive set accepted");
+        layout.a2 = backup;
+    }
+    verify(local,real);
+}
+
 void check(bool real_geometry, bool real_density)
 {
     Exchange exx;
@@ -245,7 +293,7 @@ void check(bool real_geometry, bool real_density)
     {
         // 两个进程各自持有一个中心的导数。
         exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
-        exx.set_Cs({{rank,original.at(rank)}},0);
+        check_geometry(exx,rank,original,real_geometry);
         exx.set_Vs({{rank,v.at(rank)}},0);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);

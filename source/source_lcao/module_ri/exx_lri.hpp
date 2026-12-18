@@ -653,7 +653,12 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
     }
-    this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+#ifdef RI_DIRECT_GEOMETRY
+    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold))
+#endif
+    {
+        this->exx_lri.set_Cs(Cs, this->info.C_threshold);
+    }
     Cs.clear();
 #ifdef RI_COMPACT_STRESS
     if ((!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
