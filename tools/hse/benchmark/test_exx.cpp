@@ -142,7 +142,7 @@ void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
         const auto& old_pack = exx.lri.data_pool.at("Cs_");
         const Map reference = old_pack.Ds_ab;
         const auto index = old_pack.index_Ds_ab;
-        const bool used = RI::GeometryRows::install(exx,local,0.0);
+        const bool used = RI::GeometryRows::install(exx,local,0.0,RI::GeometryRows::Kind::C);
         if (used != fast) throw std::runtime_error("Wrong C exchange path");
         const auto& pack = exx.lri.data_pool.at("Cs_");
         require_same_blocks(reference,pack.Ds_ab);
@@ -171,16 +171,97 @@ void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
         if (!rank) images[0].erase({0,{0,0,0}});
         verify(images,false);
         if (!rank) images[0][folded] = Tensor({4,2});
-        if (RI::GeometryRows::install(exx,images,0))
+        if (RI::GeometryRows::install(exx,images,0,RI::GeometryRows::Kind::C))
             throw std::runtime_error("Invalid C dimensions accepted");
         auto& layout = exx.lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
         const auto backup = layout.a2;
         if (!rank) layout.a2.clear();
-        if (RI::GeometryRows::install(exx,local,0))
+        if (RI::GeometryRows::install(exx,local,0,RI::GeometryRows::Kind::C))
             throw std::runtime_error("Incomplete C receive set accepted");
         layout.a2 = backup;
     }
     verify(local,real);
+}
+
+// 对称的 V、D 和不对称的 C。先合并两个中心的贡献再比较 R 与 -R。
+void check_crossed(const Map& input, int rank)
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    const Exchange::TC period{3,1,1};
+    Blocks c;
+    if (!RI::GPU_Data::unpack_real(input,c)) throw std::runtime_error("Expected real C");
+    const auto ct = RI::LRI_Cal_Aux::cal_Ds_transpose(c);
+    const auto symmetric = [](const std::array<int,2>& size) {
+        Blocks data;
+        for (int a = 0; a < 2; ++a)
+            for (int b = 0; b < 2; ++b)
+                for (int r = -1; r <= 1; ++r)
+                {
+                    RI::Tensor<double> t({std::size_t(size[a]),std::size_t(size[b])});
+                    for (int i = 0; i < size[a]; ++i)
+                        for (int j = 0; j < size[b]; ++j)
+                            t(i,j) = std::cos(0.7*(7*(a-b)+i-j+2*r));
+                    data[a][{b,{r,0,0}}] = std::move(t);
+                }
+        return data;
+    };
+    auto v = symmetric({4,2});
+    const auto d = symmetric({2,3});
+    v.erase(1-rank);
+    const std::set<int> all{0,1};
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    for (bool perturb : {false,true})
+    {
+        if (perturb && !rank) v.at(0).at({1,{0,0,0}}).ptr()[0] += 0.05;
+        RI::GPU_Data::TensorBuffer<double> data(queue);
+        data.append(ct);
+        data.append(c);
+        data.append(v);
+        data.append(d);
+        data.upload();
+        const auto crossed = [&](bool first) {
+            Blocks h;
+            Engine{period,queue,data,ct,c,v,d,h,1.0}.crossed(first);
+            return RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,h,all,all);
+        };
+        const auto x = crossed(true);
+        const auto y = crossed(false);
+        double error = 0;
+        double scale = 0;
+        int missing = 0;
+        for (const auto& row : y)
+            for (const auto& block : row.second)
+            {
+                const auto& a = RI::Global_Func::find(x,block.first.first,Exchange::TAC{row.first,{-block.first.second[0],0,0}});
+                if (a.empty())
+                {
+                    ++missing;
+                    error = std::max(error,block.second.norm(std::numeric_limits<double>::max()));
+                }
+            }
+        for (const auto& row : x)
+            for (const auto& block : row.second)
+            {
+                const auto& a = block.second;
+                const auto& b = RI::Global_Func::find(y,block.first.first,Exchange::TAC{row.first,{-block.first.second[0],0,0}});
+                if (b.empty())
+                {
+                    ++missing;
+                    error = std::max(error,a.norm(std::numeric_limits<double>::max()));
+                    continue;
+                }
+                for (std::size_t i = 0; i < a.shape[0]; ++i)
+                    for (std::size_t j = 0; j < a.shape[1]; ++j)
+                    {
+                        error = std::max(error,std::abs(a(i,j)-b(j,i)));
+                        scale = std::max(scale,std::abs(a(i,j)));
+                    }
+            }
+        if (!rank) std::cout << "cross perturbed=" << perturb << " max_abs=" << error
+                             << " missing=" << missing << " scale=" << scale << std::endl;
+    }
 }
 
 void check(bool real_geometry, bool real_density)
@@ -294,7 +375,15 @@ void check(bool real_geometry, bool real_density)
         // 两个进程各自持有一个中心的导数。
         exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
         check_geometry(exx,rank,original,real_geometry);
-        exx.set_Vs({{rank,v.at(rank)}},0);
+        const Map local_v{{rank,v.at(rank)}};
+        exx.set_Vs(local_v,0);
+        const auto reference_v = exx.lri.data_pool.at("Vs_");
+        const bool direct_v = RI::GeometryRows::install(exx,local_v,0,RI::GeometryRows::Kind::V);
+        if (direct_v != real_geometry || !exx.flag_finish.Vs ||
+            reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
+            throw std::runtime_error("Incorrect V communication");
+        require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
+        if (real_geometry && real_density) check_crossed(original,rank);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);
         for (auto& entry : exx.lri.data_pool)

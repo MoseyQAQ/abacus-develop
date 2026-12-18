@@ -343,21 +343,27 @@ void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int d
 // Compact after the Coulomb cache and unscreened gradients have been
 // released. All components in a group have the same original axis.
 template<class Pool>
-void compact_derivatives(Pool& pool, const std::string& name, bool stress)
+void compact_axis(Pool& pool, const std::string& name, bool stress, int axis)
 {
     using Pack = typename Pool::mapped_type;
+    const std::string suffix = std::to_string(axis) + "_";
+    typename Pack::DerivativeCache shared;
+    pool.at(name + "s_" + suffix).compact_derivatives(shared);
+    if (stress)
+    {
+        for (int dir = 0; dir < 3; ++dir)
+        {
+            pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+        }
+    }
+}
+
+template<class Pool>
+void compact_derivatives(Pool& pool, const std::string& name, bool stress)
+{
     for (int axis = 0; axis < 3; ++axis)
     {
-        const std::string suffix = std::to_string(axis) + "_";
-        typename Pack::DerivativeCache shared;
-        pool.at(name + "s_" + suffix).compact_derivatives(shared);
-        if (stress)
-        {
-            for (int dir = 0; dir < 3; ++dir)
-            {
-                pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
-            }
-        }
+        compact_axis(pool, name, stress, axis);
     }
 }
 #endif
@@ -411,6 +417,13 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
             }
         }
         dm.clear();
+#ifdef RI_COMPACT_STRESS
+        // dC 的原始块此时已完成该轴全部筛选。dV 仍须等到 C 生成结束。
+        if (split_centres && name == "dC")
+        {
+            compact_axis(exx.lri.data_pool, name, stress, axis);
+        }
+#endif
     }
 }
 }
@@ -578,7 +591,12 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         {
             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
         }
-        this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+#ifdef RI_DIRECT_GEOMETRY
+        if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+#endif
+        {
+            this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+        }
         Vs.clear();
         progress.advance();
     }
@@ -648,13 +666,28 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         object.second.cv.clear_cache();
     }
+#ifdef RI_COMPACT_STRESS
+    // C 已经用完 Vws、dVws。先释放库仑积分的复数副本，再接收其他进程的 C。
+    if (split_centres)
+    {
+        auto& pool = this->exx_lri.lri.data_pool;
+        pool.at("Vs_").compact_geometry();
+        if (cal_dCV)
+        {
+            exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+        }
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+#endif
     const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
     if (multi && unique_c)
     {
         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
     }
 #ifdef RI_DIRECT_GEOMETRY
-    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold))
+    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
 #endif
     {
         this->exx_lri.set_Cs(Cs, this->info.C_threshold);
@@ -666,10 +699,13 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         auto& pool = this->exx_lri.lri.data_pool;
         pool.at("Cs_").split_centres = split_centres;
         pool.at("Cs_").compact_geometry();
-        pool.at("Vs_").compact_geometry();
-        if (cal_dCV && unique_v)
+        if (!split_centres)
         {
-            exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+            pool.at("Vs_").compact_geometry();
+            if (cal_dCV && unique_v)
+            {
+                exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+            }
         }
     }
 #endif
@@ -682,7 +718,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                                   this->info.C_grad_threshold, this->info.C_grad_R_threshold,
                                   calculate_stress, unique_c, split_centres, progress);
 #ifdef RI_COMPACT_STRESS
-        if (unique_c && (!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+        if (unique_c && !multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
         {
             exx_ions::compact_derivatives(this->exx_lri.lri.data_pool, "dC", calculate_stress);
         }

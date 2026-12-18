@@ -5,23 +5,23 @@
  //=======================
  // AUTHOR : Peize Lin
  // DATE :   2022-08-17
-@@ -350,6 +351,7 @@
+@@ -348,6 +349,7 @@
+     using Pack = typename Pool::mapped_type;
+     const std::string suffix = std::to_string(axis) + "_";
+     typename Pack::DerivativeCache shared;
++    HseProbe::memory(name+".compact_start"+std::to_string(axis));
+     pool.at(name + "s_" + suffix).compact_derivatives(shared);
+     if (stress)
      {
-         const std::string suffix = std::to_string(axis) + "_";
-         typename Pack::DerivativeCache shared;
-+        HseProbe::memory(name+".compact_start"+std::to_string(axis));
-         pool.at(name + "s_" + suffix).compact_derivatives(shared);
-         if (stress)
-         {
-@@ -358,6 +360,7 @@
-                 pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
-             }
+@@ -356,6 +358,7 @@
+             pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
          }
-+        HseProbe::memory(name+".compact_end"+std::to_string(axis));
      }
++    HseProbe::memory(name+".compact_end"+std::to_string(axis));
  }
- #endif
-@@ -374,6 +377,7 @@
+ 
+ template<class Pool>
+@@ -380,6 +383,7 @@
      const bool prefilter = unique && multi;
      for (int axis = 0; axis < 3; ++axis)
      {
@@ -29,15 +29,15 @@
          Blocks& dm = gradients[axis];
          const std::string suffix = std::to_string(axis) + "_";
          const auto save = [&](const Blocks& data, double threshold, const std::string& key)
-@@ -411,6 +415,7 @@
+@@ -417,6 +421,7 @@
              }
          }
          dm.clear();
 +        HseProbe::memory(name+".screen"+std::to_string(axis));
-     }
- }
- }
-@@ -421,6 +426,7 @@
+ #ifdef RI_COMPACT_STRESS
+         // dC 的原始块此时已完成该轴全部筛选。dV 仍须等到 C 生成结束。
+         if (split_centres && name == "dC")
+@@ -434,6 +439,7 @@
  {
      ModuleBase::TITLE("Exx_LRI","cal_exx_ions");
      ModuleBase::timer::start("Exx_LRI", "cal_exx_ions");
@@ -45,20 +45,25 @@
  
      // init_radial_table_ions( cal_atom_centres_core(atom_pairs_core_origin), atom_pairs_core_origin );
  
-@@ -578,7 +584,12 @@
+@@ -591,12 +597,17 @@
          {
              Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
          }
-+        HseProbe::memory("set_V.start");
-+        {
-+            HseProbe::Scope watch("set_V");
-         this->exx_lri.set_Vs(Vs, this->info.V_threshold);
-+        }
-+        HseProbe::memory("set_V.end");
++HseProbe::memory("set_V.start");
++{
++    HseProbe::Scope watch("set_V");
+ #ifdef RI_DIRECT_GEOMETRY
+         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+ #endif
+         {
+             this->exx_lri.set_Vs(Vs, this->info.V_threshold);
+         }
++}
++HseProbe::memory("set_V.end");
          Vs.clear();
          progress.advance();
      }
-@@ -644,29 +655,49 @@
+@@ -662,16 +673,26 @@
      }
      // C generation is the last user of the raw integral caches. LibRI keeps
      // the retained tensors alive through shared ownership or MPI copies.
@@ -71,8 +76,21 @@
      }
 +    }
 +    HseProbe::memory("clear_cache.end");
-     const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
-     if (multi && unique_c)
+ #ifdef RI_COMPACT_STRESS
+     // C 已经用完 Vws、dVws。先释放库仑积分的复数副本，再接收其他进程的 C。
+     if (split_centres)
+     {
+         auto& pool = this->exx_lri.lri.data_pool;
++        HseProbe::memory("compact_V.start");
++        {
++            HseProbe::Scope watch("compact_V");
+         pool.at("Vs_").compact_geometry();
++        }
++        HseProbe::memory("compact_V.end");
+         if (cal_dCV)
+         {
+             exx_ions::compact_derivatives(pool, "dV", calculate_stress);
+@@ -686,19 +707,29 @@
      {
          Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
      }
@@ -80,7 +98,7 @@
 +{
 +    HseProbe::Scope watch("set_C");
  #ifdef RI_DIRECT_GEOMETRY
-     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold))
+     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
  #endif
      {
          this->exx_lri.set_Cs(Cs, this->info.C_threshold);
@@ -99,16 +117,10 @@
          pool.at("Cs_").compact_geometry();
 +        }
 +        HseProbe::memory("compact_C.end");
-+        HseProbe::memory("compact_V.start");
-+        {
-+            HseProbe::Scope watch("compact_V");
-         pool.at("Vs_").compact_geometry();
-+        }
-+        HseProbe::memory("compact_V.end");
-         if (cal_dCV && unique_v)
+         if (!split_centres)
          {
-             exx_ions::compact_derivatives(pool, "dV", calculate_stress);
-@@ -693,6 +724,7 @@
+             pool.at("Vs_").compact_geometry();
+@@ -729,6 +760,7 @@
  #if defined(__GLIBC__)
      malloc_trim(0);
  #endif
@@ -116,7 +128,7 @@
      progress.finish();
      ModuleBase::timer::end("Exx_LRI", "cal_exx_ions");
  }
-@@ -1179,6 +1211,8 @@
+@@ -1215,6 +1247,8 @@
  {
      ModuleBase::TITLE("Exx_LRI","cal_exx_elec");
      ModuleBase::timer::start("Exx_LRI", "cal_exx_elec");
@@ -125,7 +137,7 @@
  #ifdef __GPU_RI
      if (exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
      {
-@@ -1210,7 +1244,9 @@
+@@ -1246,7 +1280,9 @@
      {
          const std::string suffix = ((PARAM.inp.cal_force || PARAM.inp.cal_stress) ? std::to_string(is) : "");
  
@@ -135,7 +147,7 @@
          this->exx_lri.cal_Hs({ "","",suffix });
  
          if (this->info.unfold_hybrid_images)
-@@ -1220,6 +1256,8 @@
+@@ -1256,6 +1292,8 @@
  
          if (!p_symrot)
          {
@@ -144,7 +156,7 @@
              bool distributed = false;
  #ifdef RI_REAL_BLOCK_REDUCTION
              if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
-@@ -1233,6 +1271,8 @@
+@@ -1269,6 +1307,8 @@
                  this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
                      this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
              }

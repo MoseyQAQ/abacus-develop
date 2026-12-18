@@ -2155,7 +2155,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,213 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -2183,6 +2183,8 @@
 +using RealBlock::Map;
 +using RealBlock::Matrix;
 +using RealBlock::Scalar;
++
++enum class Kind { C, V };
 +
 +struct Piece
 +{
@@ -2255,12 +2257,12 @@
 +}
 +
 +template<class Exchange, class Other>
-+bool install(Exchange&, const Other&, double) { return false; }
++bool install(Exchange&, const Other&, double, Kind) { return false; }
 +
 +// Input has already passed the ABACUS prefilter for distinct images.
 +// No state is committed until both ranks accept the layout and data.
 +template<class Exchange>
-+bool install(Exchange& exx, const Map& local, double threshold)
++bool install(Exchange& exx, const Map& local, double threshold, Kind kind)
 +{
 +    const MPI_Comm comm = exx.mpi_comm;
 +    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
@@ -2268,9 +2270,11 @@
 +    const std::size_t limit = 4*1024*1024;
 +    const int atoms = exx.atoms_pos.size() <= limit ? int(exx.atoms_pos.size()) : 0;
 +    const Cell& period = exx.period;
-+    int layout[] = {atoms,period[0],period[1],period[2]};
-+    MPI_Wrapper::allreduce_in_place(layout,4,MPI_MAX,comm);
-+    int valid = atoms > 0 && layout[0] == atoms;
++    const bool c = kind == Kind::C;
++    const int ndim = c ? 3 : 2;
++    int layout[] = {atoms,period[0],period[1],period[2],ndim};
++    MPI_Wrapper::allreduce_in_place(layout,5,MPI_MAX,comm);
++    int valid = atoms > 0 && layout[0] == atoms && layout[4] == ndim;
 +    std::size_t columns = atoms;
 +    for (int k = 0; k < 3; ++k)
 +    {
@@ -2283,9 +2287,9 @@
 +    if (it == lists.end()) valid = 0;
 +    else
 +    {
-+        // The original a-label predicate alone must select the whole map.
++        // Check the original a (C) or a0b0 (V) receive predicate.
 +        const auto& rows = it->second.a01;
-+        const auto& keys = it->second.a2;
++        const auto& keys = c ? it->second.a2 : it->second.b01;
 +        std::set<int> sources(rows.begin(),rows.end());
 +        std::set<Key> targets(keys.begin(),keys.end());
 +        if (sources.size() != std::size_t(atoms) || targets.size() != columns) valid = 0;
@@ -2301,7 +2305,7 @@
 +    // The owner is determined by the row. MAX merges disjoint descriptors
 +    // only, never the integral values. Zero shape denotes a missing block.
 +    using namespace Array_Operator;
-+    std::vector<unsigned> dims(3*columns*atoms,0);
++    std::vector<unsigned> dims(ndim*columns*atoms,0);
 +    Map full;
 +    for (const auto& row : local)
 +        for (const auto& entry : row.second)
@@ -2309,16 +2313,16 @@
 +            const Matrix& t = entry.second;
 +            const Key key{entry.first.first,entry.first.second % period};
 +            std::size_t col = 0;
-+            if (!RealBlock::encode(key,period,atoms,col) || t.shape.size() != 3 || !t.data ||
-+                !t.shape[0] || !t.shape[1] || !t.shape[2] || t.shape[0] > 65535 ||
-+                t.shape[1] > 65535 || t.shape[2] > 65535 || t.shape.get_shape_all() != t.data->size() ||
++            if (!RealBlock::encode(key,period,atoms,col) || t.shape.size() != std::size_t(ndim) || !t.data ||
++                !std::all_of(t.shape.begin(),t.shape.end(),[](std::size_t n) { return n && n <= 65535; }) ||
++                t.shape.get_shape_all() != t.data->size() ||
 +                !full[row.first].emplace(key,t).second)
 +            {
 +                valid = 0;
 +                continue;
 +            }
-+            auto* shape = dims.data()+3*(row.first*columns+col);
-+            std::copy_n(t.shape.begin(),3,shape);
++            auto* shape = dims.data()+ndim*(row.first*columns+col);
++            std::copy_n(t.shape.begin(),ndim,shape);
 +        }
 +    #pragma omp parallel for schedule(dynamic) reduction(&:valid)
 +    for (int a = rank; a < atoms; a += 2)
@@ -2338,12 +2342,13 @@
 +    for (int a = 0; a < atoms; ++a)
 +        for (std::size_t col = 0; col < columns; ++col)
 +        {
-+            const unsigned* shape = dims.data()+3*(a*columns+col);
++            const unsigned* shape = dims.data()+ndim*(a*columns+col);
 +            if (!shape[0]) continue;
 +            const Key key = RealBlock::decode(col,period);
-+            if (!match(aux[a],shape[0]) || !match(orbitals[a],shape[1]) ||
-+                !match(orbitals[key.first],shape[2])) return false;
-+            const Shape_Vector sizes{shape[0],shape[1],shape[2]};
++            if (!match(aux[a],shape[0])) return false;
++            if (c && (!match(orbitals[a],shape[1]) || !match(orbitals[key.first],shape[2]))) return false;
++            if (!c && !match(aux[key.first],shape[1])) return false;
++            const Shape_Vector sizes = c ? Shape_Vector{shape[0],shape[1],shape[2]} : Shape_Vector{shape[0],shape[1]};
 +            total += sizes.get_shape_all();
 +            if (a%2 != rank) full[a].emplace(key,Matrix(sizes));
 +        }
@@ -2353,10 +2358,12 @@
 +    const std::size_t capacity = (64ul << 20)/sizeof(double);
 +#endif
 +    transfer(comm,full,std::min(total,capacity));
-+    const std::vector<Label::ab> labels{Label::ab::a,Label::ab::b};
++    using Labels = std::vector<Label::ab>;
++    const Labels labels = c ? Labels{Label::ab::a,Label::ab::b} : Labels{Label::ab::a0b0};
 +    exx.lri.set_tensors_map2(full,labels,{{"flag_period",false},{"flag_comm",false},
-+                                        {"threshold_filter",threshold}},"Cs_");
-+    exx.flag_finish.Cs = true;
++                                        {"threshold_filter",threshold}},c ? "Cs_" : "Vs_");
++    if (c) exx.flag_finish.Cs = true;
++    else exx.flag_finish.Vs = true;
 +    return true;
 +}
 +}
