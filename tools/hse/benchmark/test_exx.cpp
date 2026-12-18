@@ -38,6 +38,70 @@ void check_screening()
     }
 }
 
+void require_same_blocks(const Map& expected, const Map& actual)
+{
+    if (expected.size() != actual.size()) throw std::runtime_error("Row count changed");
+    for (const auto& row : expected)
+    {
+        const auto& found = actual.at(row.first);
+        if (found.size() != row.second.size()) throw std::runtime_error("Key count changed");
+        for (const auto& item : row.second)
+        {
+            const Tensor& t = found.at(item.first);
+            if (!RI::same_shape(item.second,t) ||
+                !std::equal(t.ptr(),t.ptr()+t.data->size(),item.second.ptr()))
+                throw std::runtime_error("Block value changed");
+        }
+    }
+}
+
+void check_density(Exchange& exx, int rank, const Map& density, bool real_density)
+{
+    // 两进程持有相同的键，轨道互补。再用同一块的两个非零值检查求和。
+    Map local;
+    for (const auto& row : density)
+        for (const auto& item : row.second)
+        {
+            Tensor t(item.second.shape);
+            for (std::size_t i = rank; i < t.data->size(); i += 2) t.ptr()[i] = item.second.ptr()[i];
+            local[row.first][item.first] = std::move(t);
+        }
+    const std::vector<RI::Label::ab> labels{RI::Label::ab::a1b1, RI::Label::ab::a1b2,
+                                             RI::Label::ab::a2b1, RI::Label::ab::a2b2};
+    const auto verify = [&]() {
+        const auto reference = exx.lri.parallel->comm_tensors_map2(labels,RI::RI_Tools::cal_period(local,exx.period));
+        Map screened;
+        for (const auto& row : reference)
+            for (const auto& item : row.second)
+                if (item.second.norm(std::numeric_limits<double>::max()) > 0.01)
+                    screened[row.first][item.first] = item.second;
+        exx.set_Ds(local,0.01);
+        require_same_blocks(reference,exx.post_2D.saves.at("Ds_"));
+        require_same_blocks(screened,exx.lri.data_pool.at("Ds_").Ds_ab);
+    };
+    verify();
+    if (!real_density) return;
+    auto& first = local.begin()->second.begin()->second;
+    const Tensor saved = first.copy();
+    const auto address = [&]() { return exx.post_2D.saves.at("Ds_").begin()->second.begin()->second.ptr(); };
+    const Scalar* storage = address();
+    first.ptr()[0] = 0.006;
+    verify();
+    if (storage != address()) throw std::runtime_error("Density storage was rebuilt");
+    const auto all = [](int, const Exchange::TAC&) { return true; };
+    Map output;
+    if (rank == 1) first.ptr()[0] += Scalar(0,0.01);
+    if (RI::RealBlock::reduce(exx.mpi_comm,local,output,2,exx.period,all))
+        throw std::runtime_error("One complex rank must disable real reduction");
+    verify();
+    first = saved;
+    const Exchange::TC wrong_period{3,rank+1,1};
+    if (RI::RealBlock::reduce(exx.mpi_comm,local,output,2,wrong_period,all))
+        throw std::runtime_error("Different layouts accepted");
+    verify();
+    require_same_blocks(density,exx.post_2D.saves.at("Ds_"));
+}
+
 void check(bool real_geometry, bool real_density)
 {
     Exchange exx;
@@ -141,12 +205,12 @@ void check(bool real_geometry, bool real_density)
     const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
     if (ranks == 2)
     {
-        // 两个进程各自持有一个中心的导数。原矩阵仍走 LibRI 的通信和筛选。
+        // 两个进程各自持有一个中心的导数。
         exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
         exx.set_Cs({{rank,original.at(rank)}},0);
         exx.set_Vs({{rank,v.at(rank)}},0);
         exx.lri.data_pool.at("Cs_").split_centres = true;
-        exx.set_Ds({{rank,d.at(rank)}},0.01);
+        check_density(exx,rank,d,real_density);
         for (auto& entry : exx.lri.data_pool)
         {
             if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)

@@ -21,11 +21,15 @@ def read_rank(directory, rank):
     windows = []
     intervals = []
     keys = {}
+    libcomm = {}
+    source_key = None
     for line in (directory / f"phase-{rank}.log").read_text().splitlines():
         tag, name, *args = line.split()
         if tag == "span":
             peer, start, end, size = args
             intervals.append((name, int(peer), float(start), float(end), int(size)))
+            if name == "data_exchange":
+                libcomm[float(start)] = source_key
         elif tag == "window":
             step, start, end = args
             window = dict(name=name, step=int(step), start=float(start), end=float(end),
@@ -39,6 +43,7 @@ def read_rank(directory, rank):
         elif tag == "keys":
             step, count, size = map(int, args)
             keys[step, name] = count, size
+            source_key = name
         else:
             raise ValueError(line)
     for w in windows:
@@ -49,6 +54,8 @@ def read_rank(directory, rank):
             if label != "data_exchange" or not (w["start"] <= t0 <= t1 <= w["end"]):
                 continue
             exchange = {"elapsed": t1-t0, "start": t0, "end": t1}
+            if w["name"] == "exx":
+                exchange["matrix"] = {"Dinput": "D", "Hinput": "H"}[libcomm[t0]]
             work = []
             for stage, source, a, b, n in intervals:
                 if stage == "key_exchange" and w["start"] <= a <= b <= t0:
@@ -130,10 +137,15 @@ def main():
             print(step, name, "rank0 rank1 union overlap (keys,bytes)",
                   *((np.count_nonzero(a), int(a.sum())) for a in arrays))
         for rank, ws in enumerate(select(ranks, "exx", [step])):
-            if len(ws) != 1 or len(ws[0]["transfers"]) != 2:
-                raise ValueError(f"未找到 D 和 H 的两次传输 {rank} {step}")
-            for direction, ex in zip(("D", "H"), ws[0]["transfers"]):
-                print(step, rank, direction, {k: round(v, 5) for k, v in ex.items()})
+            if len(ws) != 1:
+                raise ValueError(f"交换记录不完整 {rank} {step}")
+            for direction, label in (("D", "D.comm"), ("H", "H.delivery")):
+                transfers = [ex for ex in ws[0]["transfers"] if ex["matrix"] == direction]
+                if transfers:
+                    for ex in transfers:
+                        print(step, rank, direction, {k: round(v, 5) for k, v in ex.items() if k != "matrix"})
+                else:
+                    print(step, rank, direction, "no LibComm", ws[0]["host"][label])
 
 
 if __name__ == "__main__":

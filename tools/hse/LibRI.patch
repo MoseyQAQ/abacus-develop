@@ -1209,16 +1209,25 @@
 +#endif
 --- a/include/RI/physics/Exx.hpp
 +++ b/include/RI/physics/Exx.hpp
-@@ -13,4 +13,8 @@
+@@ -13,4 +13,9 @@
  
  #include <cassert>
 +#include "source_lcao/module_ri/exx_progress.h"
++#include "../comm/Real_Block_Reduce.h"
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
 +#include "Exx_Gradient.h"
 +#endif
  
  namespace RI
-@@ -95,14 +99,25 @@
+@@ -24,4 +29,7 @@
+ 	const std::array<Tcell,Ndim> &period_in)
+ {
++    const auto previous = this->lri.data_pool.find("Cs_");
++    if (previous != this->lri.data_pool.end() && previous->second.split_centres)
++        this->post_2D.saves.clear();
+ 	this->mpi_comm = mpi_comm_in;
+ 	this->atoms_pos = atoms_pos_in;
+@@ -95,14 +103,33 @@
  	const std::string &save_name_suffix)
  {
 -	this->lri.set_tensors_map2(
@@ -1236,11 +1245,19 @@
 +    const auto geometry = this->lri.data_pool.find("Cs_");
 +    if (geometry != this->lri.data_pool.end() && geometry->second.split_centres)
 +    {
-+        // The centre decomposition already needs the full density on each
-+        // rank. Keep a shallow, unscreened view for energy and gradients.
++        // Drop the previous screened view and derived blocks before overwriting
++        // the full density. Retain unfiltered values for energy and derivatives.
 +        auto& full = this->post_2D.saves[key];
-+        full.clear();
-+        full = this->lri.parallel->comm_tensors_map2(labels, RI_Tools::cal_period(Ds,this->lri.period));
++        this->lri.data_pool.erase(key);
++        {
++            const auto folded = RI_Tools::cal_period(Ds,this->lri.period);
++            const auto all = [](const TA&, const TAC&) { return true; };
++            if (!RealBlock::reduce(this->mpi_comm, folded, full, this->atoms_pos.size(), this->period, all))
++            {
++                full.clear();
++                full = this->lri.parallel->comm_tensors_map2(labels,folded);
++            }
++        }
 +        this->lri.set_tensors_map2(full, labels, {{"threshold_filter", threshold},
 +                                   {"flag_comm", false}, {"flag_period", false}}, key);
 +        this->lri.data_pool.at(key).split_centres = true;
@@ -1254,7 +1271,7 @@
 +    this->flag_finish.Ds_delta = false;
  }
  template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
-@@ -279,11 +294,30 @@
+@@ -279,8 +306,12 @@
  		this->Hs);
  
 -	//if()
@@ -1271,9 +1288,9 @@
 +        this->energy = this->post_2D.cal_energy(density, this->post_2D.set_tensors_map2(this->Hs));
  
  	if(!this->flag_save_result.Hs)
- 		this->Hs.clear();
-+}
-+
+@@ -288,4 +319,19 @@
+ }
+ 
 +// Restore the original LibRI distribution for a backend change or a
 +// request for the full derivative Hamiltonian.
 +template<class LRI>
@@ -1287,9 +1304,11 @@
 +        pack.index_Ds_ab = RI_Tools::get_index(pack.Ds_ab);
 +        pack.local_derivative = false;
 +    }
- }
- 
-@@ -298,4 +332,22 @@
++}
++
+ template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
+ void Exx<TA,Tcell,Ndim,Tdata>::cal_force(
+@@ -298,4 +344,22 @@
  	assert(this->flag_finish.dCs);
  	assert(this->flag_finish.dVs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1312,53 +1331,51 @@
 +
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
-@@ -317,4 +369,5 @@
+@@ -317,4 +381,5 @@
  				this->dHs[ipos][0],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -323,4 +376,5 @@
+@@ -323,4 +388,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -332,4 +386,5 @@
+@@ -332,4 +398,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -356,4 +411,5 @@
+@@ -356,4 +423,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -365,4 +421,5 @@
+@@ -365,4 +433,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -371,4 +428,5 @@
+@@ -371,4 +440,5 @@
  				this->dHs[ipos][1],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -388,4 +446,5 @@
+@@ -388,4 +458,5 @@
  		this->force[ipos] = this->post_2D.reduce_force(force_ipos);
  	} // end for(ipos)
 +    progress.finish();
  }
  
-@@ -402,6 +461,27 @@
+@@ -402,6 +473,27 @@
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
--
--	this->stress = Tensor<Tdata>({Npos, Npos});
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
 +    if (!this->flag_save_result.dHRs && this->lri.cal_mode == LRI_Cal_Mode::GPU &&
 +        MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
@@ -1380,34 +1397,38 @@
 +            restore_exx_derivative(this->lri,"dCRs_" + axis + save_names_suffix[3],{Label::ab::a,Label::ab::b});
 +            restore_exx_derivative(this->lri,"dVRs_" + axis + save_names_suffix[4],{Label::ab::a0b0});
 +        }
-+
+ 
+-	this->stress = Tensor<Tdata>({Npos, Npos});
 +    this->stress = Tensor<Tdata>({Npos, Npos});
  
  	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
-@@ -420,4 +500,5 @@
+@@ -420,4 +512,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -429,4 +510,5 @@
+@@ -429,4 +522,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -438,4 +520,5 @@
+@@ -438,4 +532,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->stress(ipos0,ipos1) = post_2D.cal_energy(
-@@ -446,4 +529,5 @@
+@@ -446,5 +541,6 @@
  				this->dHRs[ipos0][ipos1].clear();
  		}
 +    progress.finish();
  }
  
+-}
+\ No newline at end of file
++}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
 @@ -0,0 +1,287 @@
@@ -1883,3 +1904,234 @@
  	if(this->cal_mode == LRI_Cal_Mode::CPU)
  		this->cal_loop3_CPU(labels, Ds_result, fac_add_Ds);
  	else if(this->cal_mode == LRI_Cal_Mode::CPU_fine_grained_lock)
+--- a/include/RI/comm/Real_Block_Reduce.h
++++ b/include/RI/comm/Real_Block_Reduce.h
+@@ -0,0 +1,228 @@
++#ifndef RI_REAL_BLOCK_REDUCE_H
++#define RI_REAL_BLOCK_REDUCE_H
++
++#include "../global/MPI_Wrapper.h"
++#include "../global/Tensor.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <complex>
++#include <map>
++#include <stdexcept>
++#include <vector>
++
++namespace RI
++{
++namespace MPI_Wrapper
++{
++template<class T>
++inline void allreduce_in_place(T* data, int count, MPI_Op op, MPI_Comm comm)
++{
++    if (MPI_Allreduce(MPI_IN_PLACE, data, count, mpi_get_datatype(*data), op, comm) != MPI_SUCCESS)
++        throw std::runtime_error("LibRI block reduction failed");
++}
++}
++
++namespace RealBlock
++{
++using Cell = std::array<int,3>;
++using Key = std::pair<int,Cell>;
++using Scalar = std::complex<double>;
++using Matrix = Tensor<Scalar>;
++using Row = std::map<Key,Matrix>;
++using Map = std::map<int,Row>;
++
++struct Block
++{
++    const Matrix* input = nullptr;
++    Scalar* output = nullptr;
++    std::size_t offset = 0;
++};
++
++inline std::size_t elements(unsigned shape)
++{
++    return std::size_t(shape >> 16) * (shape & 65535u);
++}
++
++// A zero descriptor is an absent key, distinct from a block of zeroes.
++inline unsigned descriptor(const Matrix& m)
++{
++    if (!m.data || m.shape.size() != 2 || m.shape[0] > 65535 || m.shape[1] > 65535 ||
++        m.shape[0]*m.shape[1] != m.data->size()) return 0;
++    return static_cast<unsigned>((m.shape[0] << 16) | m.shape[1]);
++}
++
++inline bool real(const Matrix& m)
++{
++    for (std::size_t k = 0; k < m.data->size(); ++k)
++        if (m.ptr()[k].imag() != 0 || !std::isfinite(m.ptr()[k].real())) return false;
++    return true;
++}
++
++// The receiver and sender enumerate the same centred periodic images.
++inline Key decode(std::size_t column, const Cell& period)
++{
++    Cell cell;
++    for (int k = 2; k >= 0; --k)
++    {
++        cell[k] = int(column % period[k]) - period[k]/2;
++        column /= period[k];
++    }
++    return {static_cast<int>(column),cell};
++}
++
++inline bool encode(const Key& key, const Cell& period, int atoms, std::size_t& column)
++{
++    if (key.first < 0 || key.first >= atoms) return false;
++    column = key.first;
++    for (int k = 0; k < 3; ++k)
++    {
++        const long long digit = static_cast<long long>(key.second[k]) + period[k]/2;
++        if (digit < 0 || digit >= period[k]) return false;
++        column = column * period[k] + digit;
++    }
++    return true;
++}
++
++// MPI runs on the calling thread, outside the OpenMP regions. Each
++// batch ends at a block boundary. All ranks use identical offsets.
++inline void sum(MPI_Comm comm, const std::vector<unsigned>& shapes, std::vector<Block>& blocks,
++                std::size_t capacity)
++{
++    std::vector<double> buffer(capacity);
++    for (std::size_t first = 0; first < blocks.size(); )
++    {
++        std::size_t end = first;
++        std::size_t used = 0;
++        while (end < blocks.size() && elements(shapes[end]) <= capacity - used)
++        {
++            blocks[end].offset = used;
++            used += elements(shapes[end]);
++            ++end;
++        }
++        if (used)
++        {
++            #pragma omp parallel for schedule(static)
++            for (std::size_t i = first; i < end; ++i)
++            {
++                const std::size_t n = elements(shapes[i]);
++                double* dst = buffer.data() + blocks[i].offset;
++                if (!blocks[i].input)
++                    std::fill_n(dst,n,0.0);
++                else
++                {
++                    const Scalar* src = blocks[i].input->ptr();
++                    for (std::size_t j = 0; j < n; ++j) dst[j] = src[j].real();
++                }
++            }
++            MPI_Wrapper::allreduce_in_place(buffer.data(),int(used),MPI_SUM,comm);
++            #pragma omp parallel for schedule(static)
++            for (std::size_t i = first; i < end; ++i)
++            {
++                Scalar* dst = blocks[i].output;
++                if (!dst) continue;
++                const double* src = buffer.data() + blocks[i].offset;
++                const std::size_t n = elements(shapes[i]);
++                for (std::size_t j = 0; j < n; ++j) dst[j] = src[j];
++            }
++        }
++        first = end;
++    }
++}
++
++template<class OtherMap, class Period, class Select>
++bool reduce(MPI_Comm, const OtherMap&, OtherMap&, std::size_t, const Period&, const Select&)
++{
++    return false;
++}
++
++template<class Select>
++bool reduce(MPI_Comm comm, const Map& local, Map& result, std::size_t nat,
++            const Cell& period, const Select& keep)
++{
++    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
++    // Bound metadata even for very sparse inputs. No variable length
++    // collective until ranks agree on the layout.
++    const std::size_t max_slots = 4*1024*1024;
++    const std::size_t capacity = 64*1024*1024/sizeof(double);
++    const int atoms = nat <= max_slots ? int(nat) : 0;
++    int common[] = {atoms,period[0],period[1],period[2]};
++    MPI_Wrapper::allreduce_in_place(common,4,MPI_MAX,comm);
++    int valid = atoms > 0 && atoms == common[0];
++    std::size_t columns = atoms;
++    for (int k = 0; k < 3; ++k)
++    {
++        if (period[k] <= 0 || period[k] != common[k+1] || columns > max_slots/period[k]) valid = 0;
++        else columns *= period[k];
++    }
++    if (columns*atoms > max_slots) valid = 0;
++    if (!local.empty() && (local.begin()->first < 0 || local.rbegin()->first >= atoms)) valid = 0;
++    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
++    if (!valid) return false;
++
++    std::vector<Block> blocks(columns*atoms);
++    std::vector<unsigned> shapes(blocks.size(),0);
++    #pragma omp parallel for schedule(dynamic) reduction(&:valid)
++    for (int a = 0; a < atoms; ++a)
++    {
++        const auto row = local.find(a);
++        if (row == local.end()) continue;
++        for (const auto& entry : row->second)
++        {
++            std::size_t col = 0;
++            const unsigned shape = descriptor(entry.second);
++            if (!encode(entry.first,period,atoms,col) || !elements(shape) ||
++                elements(shape) > capacity || !real(entry.second))
++            {
++                valid = 0;
++                continue;
++            }
++            const std::size_t i = a*columns + col;
++            shapes[i] = shape;
++            blocks[i].input = &entry.second;
++        }
++    }
++    MPI_Wrapper::allreduce_in_place(shapes.data(),int(shapes.size()),MPI_MAX,comm);
++    std::size_t total = 0;
++    for (std::size_t i = 0; i < blocks.size(); ++i)
++    {
++        if (blocks[i].input && descriptor(*blocks[i].input) != shapes[i]) valid = 0;
++        total += elements(shapes[i]);
++    }
++    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
++    if (!valid) return false;
++
++    // Only the outer map is shared. Reuse matching, unaliased tensors.
++    std::vector<Row*> rows(atoms);
++    for (int a = 0; a < atoms; ++a) rows[a] = &result[a];
++    #pragma omp parallel for schedule(dynamic)
++    for (int a = 0; a < atoms; ++a)
++    {
++        Row& row = *rows[a];
++        auto old = row.begin();
++        for (std::size_t col = 0; col < columns; ++col)
++        {
++            const std::size_t i = a*columns + col;
++            if (!shapes[i]) continue;
++            const Key key = decode(col,period);
++            if (!keep(a,key)) continue;
++            while (old != row.end() && old->first < key) old = row.erase(old);
++            if (old == row.end() || old->first != key)
++                old = row.emplace_hint(old,key,Matrix{});
++            Matrix& out = old->second;
++            if (descriptor(out) != shapes[i] || out.data.use_count() != 1)
++                out = Matrix({std::size_t(shapes[i] >> 16),std::size_t(shapes[i] & 65535u)});
++            blocks[i].output = out.ptr();
++            ++old;
++        }
++        row.erase(old,row.end());
++    }
++    for (auto it = result.begin(); it != result.end(); )
++        if (it->first < 0 || it->first >= atoms || it->second.empty()) it = result.erase(it);
++        else ++it;
++    sum(comm,shapes,blocks,std::min(capacity,total));
++    return true;
++}
++}
++}
++#endif

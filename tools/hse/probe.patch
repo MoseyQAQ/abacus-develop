@@ -82,19 +82,25 @@
  // ===================
  //  Author: Peize Lin
  //  date: 2022.06.02
-@@ -107,10 +108,20 @@
-         // rank. Keep a shallow, unscreened view for energy and gradients.
+@@ -110,19 +111,27 @@
+         // Drop the previous screened view and derived blocks before overwriting
+         // the full density. Retain unfiltered values for energy and derivatives.
          auto& full = this->post_2D.saves[key];
-         full.clear();
--        full = this->lri.parallel->comm_tensors_map2(labels, RI_Tools::cal_period(Ds,this->lri.period));
-+        HseProbe::Scope phase("D.fold");
-+        {
-+            typename std::decay<decltype(full)>::type folded = RI_Tools::cal_period(Ds,this->lri.period);
++        HseProbe::Scope phase("D.comm");
+         this->lri.data_pool.erase(key);
++        phase.next("D.fold");
+         {
+             const auto folded = RI_Tools::cal_period(Ds,this->lri.period);
 +            HseProbe::keys("Dinput",folded);
 +            phase.next("D.comm");
-+            full = this->lri.parallel->comm_tensors_map2(labels,std::move(folded));
+             const auto all = [](const TA&, const TAC&) { return true; };
+             if (!RealBlock::reduce(this->mpi_comm, folded, full, this->atoms_pos.size(), this->period, all))
+             {
+                 full.clear();
+                 full = this->lri.parallel->comm_tensors_map2(labels,folded);
+             }
 +            phase.next("D.cleanup");
-+        }
+         }
 +        HseProbe::keys("Dfull",full);
 +        phase.next("D.filter");
          this->lri.set_tensors_map2(full, labels, {{"threshold_filter", threshold},
@@ -104,7 +110,7 @@
      }
      else
      {
-@@ -294,6 +305,7 @@
+@@ -306,6 +315,7 @@
  		this->Hs);
  
      const std::string key = "Ds_"+save_names_suffix[2];
