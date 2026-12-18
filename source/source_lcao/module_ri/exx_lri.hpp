@@ -520,7 +520,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     };
     const auto list_As_Vs = distribute(period_Vs);
     const auto list_As_Cs = distribute(period_Cs);
-    const bool report = GlobalV::MY_RANK == 0;
+    const bool is_root = GlobalV::MY_RANK == 0;
     std::size_t tasks = 2 * (1 + (cal_dCV ? 3 : 0) + (calculate_stress ? 9 : 0));
     for (const auto& settings : this->coulomb_settings)
     {
@@ -530,8 +530,8 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
             tasks += list_As_Cs.first.size();
         }
     }
-    ExxProgress progress(multi ? "Init (rank 0)" : "Init", tasks, report);
-    ExxProgress* counter = report ? &progress : nullptr;
+    ExxProgress progress(multi ? "Init (rank 0)" : "Init", tasks, is_root);
+    ExxProgress* counter = is_root ? &progress : nullptr;
 
     std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> Vs;
     std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, Ndim>>> dVs;
@@ -580,7 +580,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
             dVs = dVs.empty() ? dVs_temp : LRI_CV_Tools::add(dVs, dVs_temp);
         }
     }
-    if (write_cv && GlobalV::MY_RANK == 0)
+    if (write_cv && is_root)
     {
         LRI_CV_Tools::write_Vs_abf(Vs, PARAM.globalv.global_out_dir + "Vs");
     }
@@ -634,7 +634,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
             }
         }
     }
-    if (write_cv && GlobalV::MY_RANK == 0)
+    if (write_cv && is_root)
     {
         LRI_CV_Tools::write_Cs_ao(Cs, PARAM.globalv.global_out_dir + "Cs");
     }

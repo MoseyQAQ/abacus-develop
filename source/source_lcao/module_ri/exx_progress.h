@@ -13,7 +13,7 @@
 class ExxProgress
 {
   public:
-    ExxProgress(const char* label, std::size_t total, bool enabled = true)
+    ExxProgress(const char* label, std::size_t total, bool enabled)
         : label_(label), total_(total), enabled_(enabled)
     {
         if (enabled_)
