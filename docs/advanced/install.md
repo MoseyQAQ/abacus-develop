@@ -119,6 +119,13 @@ is the minimum GPU release. Use the release tagged at
 it includes the GPU symmetry, accumulation, OpenMP, atom-list and DDLA adapter
 fixes. Earlier LibRI versions remain usable for CPU RI.
 
+The single-GPU HSE optimization in this branch pairs the CUDA kernels in
+`source/source_lcao/module_ri/exx_tiles.cu` with `tools/hse/LibRI.patch`.
+Use the exact LibRI revision above and apply the patch before configuring
+ABACUS. The build script in `tools/hse/` normalizes line endings and applies
+the patch to a temporary copy. An unmodified LibRI uses its own contraction
+path.
+
 Use [DDLA v0.0.7](https://github.com/userchba/LibDDLA/releases/tag/v0.0.7)
 or a newer compatible release, built with CUDA support. ABACUS consumes its
 installed `LibDDLAConfig.cmake` package, `ddla::ddla` target and public

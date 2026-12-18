@@ -35,12 +35,15 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,889 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
 +#include <algorithm>
 +#include <typeinfo>
++#ifdef __CUDA
++#include "source_lcao/module_ri/exx_tiles.h"
++#endif
 +#include "../../global/Blas_Interface-Tensor.h"
 +#include <unordered_map>
 +#include "../../global/MPI_Wrapper.h"
@@ -164,6 +167,161 @@
 +        return {x.first, (x.second - origin.second) % period};
 +    }
 +
++#ifdef __CUDA
++    // For one centre the intermediate M(l,p,i) is already contiguous over
++    // all neighbours l in device allocation order. Flatten (p,i) into P.
++    // Pack k in panels so the same large GEMM implements the contraction
++    // into M, its transpose into H, and the coefficient of dC.
++    enum class Target { intermediate, hamiltonian, derivative };
++
++    bool panel_product(const TA& i, const Row& arow, Product& m, Result& out,
++                       const Blocks& ds, Target target) const
++    {
++        if (!std::is_same<T,double>::value && !std::is_same<T,std::complex<double>>::value)
++            return false;
++        if (arow.empty() || !m.totalSize) return false;
++        const auto& columns = m.ptrList.at(i);
++        const Pack& first = columns.begin()->second;
++        const std::size_t width = first.shape[1] * first.shape[2];
++        const std::size_t length = m.totalSize / width;
++        const std::size_t limit = (96ul << 20) / sizeof(T);
++        const std::size_t capacity = limit / (length + width);
++        if (!capacity) return false;
++        if (target == Target::intermediate && m.h_array_1.size() * 6 < columns.size() * arow.size())
++            return false;
++        std::size_t total = 0;
++        for (const auto& ik : arow)
++        {
++            const auto& shape = ik.second.shape;
++            if (shape[2] > capacity || shape[0] * shape[1] != width) return false;
++            total += shape[2];
++        }
++        for (const auto& il : columns)
++            if (il.second.shape[1] * il.second.shape[2] != width) return false;
++
++        using Block = ExxTiles::Block;
++        using Copy = ExxTiles::Copy;
++        std::vector<Block> a;
++        std::vector<Block> d;
++        std::vector<std::size_t> positions;
++        struct Panel
++        {
++            std::size_t ai;
++            std::size_t di;
++            int k;
++        };
++        std::vector<Panel> panels;
++        const int p = width;
++        const int l = length;
++        for (const auto& ik : arow)
++        {
++            const int nk = ik.second.shape[2];
++            const std::size_t begin = d.size();
++            if (panels.empty() || panels.back().k + nk > capacity)
++                panels.push_back({a.size(), d.size(), 0});
++            const int k0 = panels.back().k;
++            const Row& row = Global_Func::find(ds, ik.first.first);
++            for (const auto& il : columns)
++            {
++                const Pack& M = il.second;
++                const Key kl = relative(il.first, ik.first);
++                const int col = M.pos / width;
++                const int nl = M.shape[0];
++                if (target == Target::hamiltonian)
++                {
++                    const Pack& dst = out.insert(ik.first.first, kl, {std::size_t(nk),M.shape[0]});
++                    positions.push_back(dst.pos);
++                    out.h_array.pop_back(); // panel output needs no per-product pointer table
++                    d.push_back({nullptr, k0, col, nk, nl});
++                }
++                else
++                {
++                    const Mat& D = Global_Func::find(row, kl);
++                    if (D.empty()) continue;
++                    d.push_back({data(D), k0, col, nk, nl});
++                }
++            }
++            if (begin == d.size()) continue;
++            if (target == Target::derivative)
++            {
++                const Pack& dst = out.insert(i, ik.first,
++                    {first.shape[1], first.shape[2], std::size_t(nk)});
++                positions.push_back(dst.pos);
++                a.push_back({nullptr, 0, k0, p, nk});
++            }
++            else a.push_back({data(ik.second), 0, k0, p, nk});
++            panels.back().k += nk;
++        }
++        if (a.empty()) return true;
++        panels.push_back({a.size(),d.size(),0});
++        if (target == Target::intermediate)
++        {
++            m.queue_ = queue;
++            GPU_Backend::allocate(&m.d_data,m.totalSize,queue);
++        }
++        else
++        {
++            out.queue_ = queue;
++            GPU_Backend::allocate(&out.d_data,out.totalSize,queue);
++            if (target == Target::hamiltonian)
++                GPU_Backend::memset(out.d_data,0,out.totalSize*sizeof(T),queue);
++            auto& output = target == Target::hamiltonian ? d : a;
++            for (std::size_t n = 0; n < positions.size(); ++n)
++                output[n].data = out.d_data + positions[n];
++        }
++
++        struct Descriptors
++        {
++            GPU_Backend::Queue q;
++            Block* device;
++            ~Descriptors() { GPU_Backend::free(device,q); }
++        };
++        Descriptors descriptors{queue,nullptr};
++        GPU_Backend::allocate(&descriptors.device, a.size()+d.size(), queue);
++        GPU_Backend::upload(a.size(),a.data(),descriptors.device,queue);
++        GPU_Backend::upload(d.size(),d.data(),descriptors.device+a.size(),queue);
++        Product workspace;
++        workspace.queue_ = queue;
++        GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
++        void* stream = ddla::ddlaGetStream(queue);
++        const int parts = sizeof(T)/sizeof(double);
++        for (std::size_t s = 0; s+1 < panels.size(); ++s)
++        {
++            const Panel& panel = panels[s];
++            const int k = panel.k;
++            if (!k) continue;
++            const Block* ab = descriptors.device+panel.ai;
++            const Block* db = descriptors.device+a.size()+panel.di;
++            const int na = panels[s+1].ai-panel.ai;
++            const int nd = panels[s+1].di-panel.di;
++            T* A = workspace.d_data;
++            T* D = A + width*k;
++            if (target != Target::derivative)
++                ExxTiles::transfer(stream,Copy::gather,A,k,parts,ab,na);
++            if (target != Target::hamiltonian)
++            {
++                GPU_Backend::memset(D,0,length*k*sizeof(T),queue);
++                ExxTiles::transfer(stream,Copy::gather,D,l,parts,db,nd);
++            }
++            // Column-major cuBLAS sees the transposes of the row-major panels.
++            if (target == Target::intermediate)
++                ddla::gemm<T>(queue,'T','T',p,l,k,T(1),A,k,D,l,T(s!=0),m.d_data,p);
++            else if (target == Target::hamiltonian)
++            {
++                ddla::gemm<T>(queue,'T','T',l,k,p,T(1),m.d_data,p,A,k,T(0),D,l);
++                ExxTiles::transfer(stream,Copy::add,D,l,parts,db,nd);
++            }
++            else
++            {
++                ddla::gemm<T>(queue,'T','T',k,p,l,T(1),D,l,m.d_data,p,T(0),A,k);
++                ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
++            }
++        }
++        GPU_Backend::sync(queue);
++        return true;
++    }
++#endif
++
 +    // The diagonal contractions have an independent three-index intermediate
 +    // for each (i,l). Split on i to bound its lifetime and device footprint.
 +    void diagonal(bool first) const
@@ -225,27 +383,33 @@
 +            else build_il(i, Global_Func::find(coulomb, i), m);
 +            if (!m.totalSize) continue;
 +            Result out;
-+            Dim_mnk dim;
-+            Pointers<T> d;
-+            for (const auto& ik : row.second)
++#ifdef __CUDA
++            if (!panel_product(i,row.second,m,out,second,Target::derivative))
++#endif
 +            {
-+                const Row& ds = Global_Func::find(second, ik.first.first);
-+                for (const auto& ix : m.ptrList.at(i))
++                Dim_mnk dim;
++                Pointers<T> d;
++                for (const auto& ik : row.second)
 +                {
-+                    const Mat& D = Global_Func::find(ds, relative(ix.first, ik.first));
-+                    if (D.empty()) continue;
-+                    const Pack& M = ix.second;
-+                    m.insert_2nd(M);
-+                    d.host.push_back(data(D));
-+                    out.insert(i, ik.first, {M.shape[1], M.shape[2], D.shape[0]});
-+                    dim.input({M.shape[1], M.shape[2]}, D.shape[0], M.shape[0]);
++                    const Row& ds = Global_Func::find(second, ik.first.first);
++                    for (const auto& ix : m.ptrList.at(i))
++                    {
++                        const Mat& D = Global_Func::find(ds, relative(ix.first, ik.first));
++                        if (D.empty()) continue;
++                        const Pack& M = ix.second;
++                        m.insert_2nd(M);
++                        d.host.push_back(data(D));
++                        out.insert(i, ik.first, {M.shape[1], M.shape[2], D.shape[0]});
++                        dim.input({M.shape[1], M.shape[2]}, D.shape[0], M.shape[0]);
++                    }
 +                }
++                if (!out.totalSize) continue;
++                d.upload(queue);
++                m.upload_2nd(queue);
++                out.upload(queue);
++                single(dim, GPU_Backend::Trans, GPU_Backend::Trans, m.d_array_2, d.device, out.d_array);
 +            }
 +            if (!out.totalSize) continue;
-+            d.upload(queue);
-+            m.upload_2nd(queue);
-+            out.upload(queue);
-+            single(dim, GPU_Backend::Trans, GPU_Backend::Trans, m.d_array_2, d.device, out.d_array);
 +            Blocks coeff;
 +            out.download(coeff, queue, T(1));
 +            for (const auto& ik : coeff.at(i))
@@ -258,6 +422,9 @@
 +
 +    void finish_kl(const TA& i, const Row& arow, Product& m, Result& out) const
 +    {
++#ifdef __CUDA
++        if (panel_product(i, arow, m, out, density, Target::hamiltonian)) return;
++#endif
 +        Pointers<T> a;
 +        Dim_mnk dim;
 +        for (const auto& ik : arow)
@@ -301,6 +468,10 @@
 +            }
 +        }
 +        if (!m.totalSize) return;
++#ifdef __CUDA
++        Result unused;
++        if (panel_product(i, arow, m, unused, density, Target::intermediate)) return;
++#endif
 +        d.upload(queue);
 +        a.upload(queue);
 +        m.upload_1st(queue);
@@ -443,7 +614,7 @@
 +            const std::size_t size = std::size_t(shape[0]) * shape[1];
 +            capacity = std::max(capacity, size);
 +        }
-+        const std::size_t limit = std::max(capacity, (384ul << 20) / sizeof(T));
++        const std::size_t limit = std::max(capacity, (192ul << 20) / sizeof(T));
 +        for (const auto& group : groups)
 +        {
 +            const std::size_t size = std::size_t(group.first[0]) * group.first[1];
@@ -539,6 +710,10 @@
 +            }
 +        }
 +        if (!m.totalSize) return;
++#ifdef __CUDA
++        Result unused;
++        if (!il && panel_product(i, arow, m, unused, density, Target::intermediate)) return;
++#endif
 +        x.upload(queue);
 +        y.upload(queue);
 +        m.upload_1st(queue);
@@ -590,6 +765,13 @@
 +            build_crossed(i, row.second, il, weighted);
 +            if (!weighted.totalSize) continue;
 +            Result out;
++#ifdef __CUDA
++            if (il && panel_product(i,row.second,weighted,out,density,Target::hamiltonian))
++            {
++                if (out.totalSize) out.download(result,queue,factor);
++                continue;
++            }
++#endif
 +            Dim_mnk finish;
 +            Pointers<T> c;
 +            for (const auto& ij : weighted.ptrList.at(i))

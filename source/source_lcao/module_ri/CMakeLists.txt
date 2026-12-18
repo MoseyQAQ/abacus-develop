@@ -35,6 +35,9 @@ if(ENABLE_LIBRI)
       exx_workspace.cpp
       ri_util.cpp)
   endif()
+  if(USE_CUDA AND ENABLE_LIBRI_GPU)
+    list(APPEND objects exx_tiles.cu)
+  endif()
   add_library(ri OBJECT ${objects})
 
   if(BUILD_TESTING)

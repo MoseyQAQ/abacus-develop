@@ -1,0 +1,81 @@
+#include "exx_tiles.h"
+
+#include <cuda_runtime.h>
+#include <stdexcept>
+
+namespace RI
+{
+namespace ExxTiles
+{
+namespace
+{
+template <Copy mode>
+__global__ void copy_blocks(
+    double *panel,
+    int stride,
+    int components,
+    const Block *blocks)
+{
+    const Block block = blocks[blockIdx.x];
+    const int width = block.cols * components;
+    double *src = static_cast<double *>(block.data);
+    double *dst = panel + (static_cast<size_t>(block.row) * stride + block.col) * components;
+    for (int n = blockIdx.y * blockDim.x + threadIdx.x; n < block.rows * width; n += gridDim.y * blockDim.x)
+    {
+        const int row = n / width;
+        const int col = n - row * width;
+        const size_t idx = static_cast<size_t>(row) * stride * components + col;
+        if (mode == Copy::gather)
+        {
+            dst[idx] = src[n];
+        }
+        else if (mode == Copy::scatter)
+        {
+            src[n] = dst[idx];
+        }
+        else
+        {
+            // 不同晶胞的贡献可能落到同一个周期像上。
+            atomicAdd(src + n, dst[idx]);
+        }
+    }
+}
+} // namespace
+
+void transfer(
+    void *stream,
+    Copy mode,
+    void *panel,
+    int stride,
+    int components,
+    const Block *blocks,
+    int count)
+{
+    if (count == 0)
+    {
+        return;
+    }
+    cudaStream_t queue = static_cast<cudaStream_t>(stream);
+    double *data = static_cast<double *>(panel);
+    // 积分块数量少、块内元素多，让多个线程块共同搬运一个积分块。
+    const dim3 grid(count, count < 32 ? 128 : (count < 512 ? 16 : 1));
+    switch (mode)
+    {
+    case Copy::gather:
+        copy_blocks<Copy::gather><<<grid, 256, 0, queue>>>(data, stride, components, blocks);
+        break;
+    case Copy::scatter:
+        copy_blocks<Copy::scatter><<<grid, 256, 0, queue>>>(data, stride, components, blocks);
+        break;
+    case Copy::add:
+        copy_blocks<Copy::add><<<grid, 256, 0, queue>>>(data, stride, components, blocks);
+        break;
+    }
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess)
+    {
+        throw std::runtime_error(cudaGetErrorString(status));
+    }
+}
+} // namespace ExxTiles
+} // namespace RI

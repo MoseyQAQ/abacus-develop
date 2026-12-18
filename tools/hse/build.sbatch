@@ -65,11 +65,13 @@ cp -d "$ABACUS_ROOT"/dependencies/ddla/lib/libddla.so* ddla-build/src/
 cmake --install ddla-build > /dev/null
 # 小规模的 CPU/GPU 逐元素检查也可单独提交 sbatch --qos=rush-1o2gpu --gpus-per-node=1 tools/hse/build.sbatch check。
 if [[ "$variant" == check ]]; then
-    mpicxx -std=c++14 -O2 -fopenmp -D__DDLA_RI -D__GPU_RI -D__MPI -D__EXX -D__LCAO \
+    nvcc -std=c++14 -arch=sm_70 -O2 -c abacus/source/source_lcao/module_ri/exx_tiles.cu -o exx_tiles.o
+    mpicxx -std=c++14 -O2 -fopenmp -D__CUDA -D__DDLA_RI -D__GPU_RI -D__MPI -D__EXX -D__LCAO \
         -ffunction-sections -fdata-sections -Wl,--gc-sections -Iabacus/source -Iabacus/source/source_base/module_container -I/opt/devtools/fftw/fftw-3.3.10/include \
         -ILibRI/include -I"$ref/LibComm-master/include" -Ideps/include \
         -I/opt/devtools/nvidia/cuda-12.9.1/targets/x86_64-linux/include \
-        abacus/source/source_base/module_external/blas_connector_matrix.cpp "$root/benchmark/test_exx.cpp" -Ldeps/lib -lddla \
+        abacus/source/source_base/module_external/blas_connector_{matrix,base}.cpp "$root/benchmark/test_exx.cpp" exx_tiles.o \
+        -L/opt/devtools/nvidia/cuda-12.9.1/targets/x86_64-linux/lib -lcublas -lcudart -Ldeps/lib -lddla \
         -L/opt/devtools/saiblas/2603-gnu-avx512/lib -lopenblas -o test_exx
     ./test_exx
     exit

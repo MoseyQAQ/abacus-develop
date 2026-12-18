@@ -1,6 +1,7 @@
 // 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
 // 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
 #include <RI/physics/Exx.h>
+#include "source_lcao/module_ri/exx_tiles.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <algorithm>
 #include <cmath>
@@ -134,13 +135,77 @@ void check_transform(size_t elements, int nk, int rows)
     }
     std::cout << "elements=" << elements << " nk=" << nk << " rows=" << rows
               << " max_error=" << error << std::endl;
-    if (error > 1e-11) throw std::runtime_error("Fourier mismatch");
+    if (error > 1e-11)
+    {
+        throw std::runtime_error("Fourier mismatch");
+    }
 }
 
-int main(int argc, char** argv)
+// 两个周期像共享同一块数据，检查非连续布局、补零和累加。
+void check_tiles(int components)
+{
+    namespace GPU = RI::GPU_Backend;
+    using RI::ExxTiles::Block;
+    using RI::ExxTiles::Copy;
+    using RI::ExxTiles::transfer;
+    GPU::Context context(MPI_COMM_WORLD);
+    GPU::Queue queue = context.queue();
+    void *stream = ddla::ddlaGetStream(queue);
+    const int rows = 257;
+    const int cols = 67;
+    const int stride = 2 * cols + 3;
+    std::vector<double> input(rows * cols * components);
+    std::vector<double> panel((rows + 2) * stride * components, 0.0);
+    for (size_t n = 0; n < input.size(); ++n)
+    {
+        input[n] = static_cast<double>(n + 1);
+        const int row = n / (cols * components);
+        const int offset = n % (cols * components);
+        panel[((row + 1) * stride + 1) * components + offset] = input[n];
+        panel[((row + 1) * stride + cols + 2) * components + offset] = input[n];
+    }
+    double *data = nullptr;
+    double *packed = nullptr;
+    Block *blocks = nullptr;
+    GPU::allocate(&data, input.size(), queue);
+    GPU::allocate(&packed, panel.size(), queue);
+    GPU::allocate(&blocks, 2, queue);
+    const Block images[] = {{data, 1, 1, rows, cols}, {data, 1, cols + 2, rows, cols}};
+    GPU::upload(2, images, blocks, queue);
+    GPU::upload(input.size(), input.data(), data, queue);
+    GPU::memset(packed, 0, panel.size() * sizeof(double), queue);
+    transfer(stream, Copy::gather, packed, stride, components, blocks, 2);
+    GPU::memset(data, 0, input.size() * sizeof(double), queue);
+    transfer(stream, Copy::scatter, packed, stride, components, blocks, 1);
+    transfer(stream, Copy::add, packed, stride, components, blocks, 2);
+    std::vector<double> actual(panel.size());
+    std::vector<double> result(input.size());
+    GPU::download(actual.size(), packed, actual.data(), queue);
+    GPU::download(result.size(), data, result.data(), queue);
+    GPU::sync(queue);
+    GPU::free(blocks, queue);
+    GPU::free(packed, queue);
+    GPU::free(data, queue);
+    if (actual != panel)
+    {
+        throw std::runtime_error("Incorrect panel layout");
+    }
+    for (size_t n = 0; n < input.size(); ++n)
+    {
+        if (result[n] != 3 * input[n])
+        {
+            throw std::runtime_error("Incorrect periodic accumulation");
+        }
+    }
+    std::cout << "tile components=" << components << " passed" << std::endl;
+}
+
+int main(int argc, char **argv)
 {
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
+    check_tiles(1);
+    check_tiles(2);
     check_transform(17, 131, 11);
     check_transform(262149, 3, 1);
     check(true, true);
