@@ -389,15 +389,15 @@
      }
  
      void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
-@@ -1243,16 +1274,27 @@
-                         &D == &wrapper(Block::a2b1).Ds_ab && &D == &wrapper(Block::a2b2).Ds_ab;
-     Blocks c, v, d, h;
+@@ -1245,16 +1276,27 @@
+     Blocks local_c, v, d, h;
      auto& cp = wrapper(Block::a);
+     const Blocks& c = cp.real_blocks.empty() ? local_c : cp.real_blocks;
 +    HseProbe::Scope realProbe("real");
  #ifdef RI_TEST_EXX_STREAM
      used_cross_pair() = false;
  #endif
-     const bool real = shared && unpack_real(D,d) && geometry_blocks(cp,c) &&
+     const bool real = shared && unpack_real(D,d) && (!c.empty() || unpack_real(C,local_c)) &&
                        geometry_blocks(wrapper(Block::a0b0),v);
      if (!agree_exx(real,cp.split_centres,comm)) return false;
 -    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);

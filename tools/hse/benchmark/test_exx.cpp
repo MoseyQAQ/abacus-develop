@@ -226,6 +226,39 @@ void require_same_blocks(const Map& expected, const Map& actual)
     }
 }
 
+// 这里使用完整的、已归约的 D。边界等于阈值时必须舍弃，完整 D 不能被改写。
+void check_local_density()
+{
+    Exchange exx;
+    exx.lri.mpi_comm = MPI_COMM_WORLD;
+    Map full, expected;
+    for (int i = 0; i < 16; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            const Exchange::TAC key{j,{0,0,0}};
+            Tensor t({2,2});
+            t.ptr()[0] = j == 0 ? 0.01 : std::nextafter(0.01, j == 1 && i != 0 ? 1.0 : 0.0);
+            full[i][key] = t;
+            if (j == 1 && i != 0) expected[i][key] = t.copy();
+        }
+    }
+    const auto label = RI::Label::ab::a1b1;
+    const std::map<std::string,double> options{{"flag_period",0},{"flag_comm",0},{"threshold_filter",0.01}};
+    exx.lri.set_tensors_map2(full,{label},options,"test");
+    const auto& pack = exx.lri.data_pool.at("test");
+    require_same_blocks(expected,pack.Ds_ab);
+    if (pack.index_Ds_ab != RI::RI_Tools::get_index(expected) || full.at(0).size() != 3)
+        throw std::runtime_error("Density index mismatch");
+    exx.lri.filter_funcs[label] = [](const Tensor&,double) { return true; };
+    exx.lri.set_tensors_map2(full,{label},options,"custom");
+    require_same_blocks(full,exx.lri.data_pool.at("custom").Ds_ab);
+    RI::GPU_Data::SparseExx<int,Exchange::TC,double>::Blocks out;
+    full.at(15).rbegin()->second.ptr()[3] = Scalar(0,1e-25);
+    if (RI::GPU_Data::unpack_real(full,out) || !out.empty())
+        throw std::runtime_error("Nonzero imaginary density accepted");
+}
+
 void check_density(Exchange& exx, int rank, const Map& density, bool real_density)
 {
     // 两进程持有相同的键，轨道互补。再用同一块的两个非零值检查求和。
@@ -1138,6 +1171,7 @@ int main(int argc, char **argv)
     {
         check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
     }
+    check_local_density();
     check_orientations();
     check_pair_gate();
     check(true, true, PairCase::symmetric);

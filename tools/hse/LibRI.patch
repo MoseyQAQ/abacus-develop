@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1348 @@
+@@ -0,0 +1,1350 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -1205,8 +1205,8 @@
 +template<class Source, class TA, class Key, class Real>
 +bool unpack_real(const Source& input, std::map<TA,std::map<Key,Tensor<Real>>>& real)
 +{
-+    for (const auto& row : input)
-+        for (const auto& item : row.second)
++    return transform_block_rows(input, real, [](const auto& row, auto& dst) {
++        for (const auto& item : row)
 +        {
 +            const auto& src = item.second;
 +            Tensor<Real> r(src.shape);
@@ -1216,9 +1216,10 @@
 +                if (std::imag(value) != 0) return false;
 +                r.ptr()[i] = std::real(value);
 +            }
-+            real[row.first][item.first] = std::move(r);
++            dst.emplace_hint(dst.end(), item.first, std::move(r));
 +        }
-+    return true;
++        return true;
++    });
 +}
 +
 +// A shallow map copy keeps tensor storage shared with the ion-step pack.
@@ -1355,12 +1356,13 @@
 +    const auto& D = wrapper(Block::a1b1).Ds_ab;
 +    const bool shared = &C == &wrapper(Block::b).Ds_ab && &D == &wrapper(Block::a1b2).Ds_ab &&
 +                        &D == &wrapper(Block::a2b1).Ds_ab && &D == &wrapper(Block::a2b2).Ds_ab;
-+    Blocks c, v, d, h;
++    Blocks local_c, v, d, h;
 +    auto& cp = wrapper(Block::a);
++    const Blocks& c = cp.real_blocks.empty() ? local_c : cp.real_blocks;
 +#ifdef RI_TEST_EXX_STREAM
 +    used_cross_pair() = false;
 +#endif
-+    const bool real = shared && unpack_real(D,d) && geometry_blocks(cp,c) &&
++    const bool real = shared && unpack_real(D,d) && (!c.empty() || unpack_real(C,local_c)) &&
 +                      geometry_blocks(wrapper(Block::a0b0),v);
 +    if (!agree_exx(real,cp.split_centres,comm)) return false;
 +    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
@@ -2005,8 +2007,7 @@
 +}
 --- a/include/RI/ri/Data_Pack.h
 +++ b/include/RI/ri/Data_Pack.h
-@@ -9,6 +9,9 @@
- #include "../global/Global_Func-1.h"
+@@ -10,4 +10,7 @@
  #include "Label.h"
  
 +#include <algorithm>
@@ -2014,11 +2015,29 @@
 +#include <type_traits>
  #include <vector>
  #include <map>
- #include <set>
-@@ -16,6 +19,100 @@
- namespace RI
+@@ -17,4 +20,118 @@
  {
  
++// Read immutable input rows in parallel. Publish only complete, nonempty
++// rows in key order. A rejected conversion leaves the destination untouched.
++template<class Input, class Output, class Convert>
++bool transform_block_rows(const Input& input, Output& result, const Convert& convert)
++{
++    std::vector<const typename Input::value_type*> rows;
++    rows.reserve(input.size());
++    for (const auto& row : input) rows.push_back(&row);
++    std::vector<typename Output::mapped_type> output(rows.size());
++    int valid = 1;
++#pragma omp parallel for schedule(dynamic) if(rows.size() >= 8) reduction(&:valid)
++    for (std::size_t i = 0; i < rows.size(); ++i)
++        valid &= convert(rows[i]->second, output[i]);
++    if (!valid) return false;
++    for (std::size_t i = 0; i < rows.size(); ++i)
++        if (!output[i].empty())
++            result.emplace_hint(result.end(), rows[i]->first, std::move(output[i]));
++    return true;
++}
++
 +// Only the layout of V and the right C determines which (i,l) columns
 +// can be consumed. Keep the exact key lists, never density data or pointers.
 +template<class TA, class TC>
@@ -2115,9 +2134,7 @@
 +
  template<typename TA, typename TC, typename Tdata>
  struct Data_Pack
- {
-@@ -24,6 +121,87 @@
- 
+@@ -25,4 +142,85 @@
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
 +
@@ -2203,9 +2220,7 @@
 +    }
  };
  
- 
-@@ -40,6 +218,17 @@
- 		return this->data_pool.at( this->data_ab_name.at(label) );
+@@ -41,4 +239,15 @@
  	}
  
 +    // Generic contractions always access full tensors, including when a
@@ -2221,11 +2236,60 @@
 +
  	std::map<std::string, Data_Pack<TA,TC,Tdata>> &data_pool;
  	std::unordered_map<Label::ab, std::string> &data_ab_name;
- };
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -68,6 +68,12 @@
- 	for(const Label::ab &label : label_list)
+@@ -46,19 +46,35 @@
+ 	const std::map<std::string, double> para = Map_Operator::cover(para_default, para_in);
+ 
+-	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_new =
+-		para.at("flag_period")
+-		? RI_Tools::cal_period(Ds_local, this->period)
+-		: Ds_local;
+-
+-	if(para.at("flag_comm"))
+-		Ds_new = this->parallel->comm_tensors_map2(label_list, std::move(Ds_new));
+-
+-	if(para.at("flag_filter"))
+-	{
+-		std::vector<RI_Tools::T_filter_func<Tdata>> filter_func_list;
+-		for(const Label::ab &label : label_list)
+-			filter_func_list.push_back(this->filter_funcs[label]);
+-		Ds_new = RI_Tools::filter(std::move(Ds_new), filter_func_list, para.at("threshold_filter"));
+-	}
++    // An already reduced D needs no map copy or communication. All four
++    // exchange labels normally have the same stateless max-norm predicate.
++    using Filter = MaxBlockFilter<Tdata>;
++    bool local = !para.at("flag_period") && !para.at("flag_comm") && para.at("flag_filter")
++                 && !label_list.empty();
++    for (const auto label : label_list)
++        local = local && this->filter_funcs.at(label).template target<Filter>() != nullptr;
++
++    std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_new;
++    if (local)
++    {
++        const Tdata_real threshold = para.at("threshold_filter");
++        transform_block_rows(Ds_local, Ds_new, [threshold](const auto& row, auto& kept) {
++            for (const auto& item : row)
++                if (Filter{}(item.second, threshold))
++                    kept.emplace_hint(kept.end(), item.first, item.second);
++            return true;
++        });
++    }
++    else
++    {
++        Ds_new = para.at("flag_period") ? RI_Tools::cal_period(Ds_local, this->period) : Ds_local;
++        if (para.at("flag_comm"))
++            Ds_new = this->parallel->comm_tensors_map2(label_list, std::move(Ds_new));
++        if (para.at("flag_filter"))
++        {
++            std::vector<RI_Tools::T_filter_func<Tdata>> filters;
++            for (const auto label : label_list) filters.push_back(this->filter_funcs[label]);
++            Ds_new = RI_Tools::filter(Ds_new, filters, para.at("threshold_filter"));
++        }
++    }
+ 
+ 	const std::string save_name =
+@@ -69,4 +85,10 @@
  		this->data_ab_name[label] = save_name;
  
 +    this->data_pool[save_name].split_centres = false;
@@ -2236,7 +2300,6 @@
 +    this->data_pool[save_name].diagonal_columns = {};
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
- 	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);
 --- a/include/RI/ri/LRI.hpp
 +++ b/include/RI/ri/LRI.hpp
 @@ -12,17 +12,37 @@
