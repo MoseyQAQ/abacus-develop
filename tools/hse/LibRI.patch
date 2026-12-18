@@ -111,13 +111,17 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1095 @@
+@@ -0,0 +1,1348 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
 +#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <type_traits>
 +#include <typeinfo>
 +#ifdef __CUDA
++#include <cuda_runtime_api.h>
 +#include "source_lcao/module_ri/exx_tiles.h"
 +#endif
 +#include "../../global/Blas_Interface-Tensor.h"
@@ -126,9 +130,49 @@
 +#include "Dim.h"
 +#include "GPU_Data_Mul.h"
 +#include "GPU_Data_Output.h"
++#include "../Data_Pack.h"
 +
 +namespace RI {
 +namespace GPU_Data {
++
++// Reuse two bounded slots across all chunks of one orientation sweep.
++// Packing the next slot overlaps the outstanding copy on the DDLA stream.
++class UploadStage
++{
++    void* host = nullptr;
++    bool attempted = false;
++public:
++#ifdef RI_TEST_EXX_STREAM
++    static constexpr std::size_t bytes = 7*sizeof(double);
++#else
++    static constexpr std::size_t bytes = 16ul << 20;
++#endif
++    UploadStage() = default;
++    UploadStage(const UploadStage&) = delete;
++    UploadStage& operator=(const UploadStage&) = delete;
++    ~UploadStage()
++    {
++#ifdef __CUDA
++        if (host) cudaFreeHost(host);
++#endif
++    }
++
++    void* acquire(std::size_t size)
++    {
++#ifdef __CUDA
++        if (!attempted && size >= bytes)
++        {
++            attempted = true;
++            void* allocation = nullptr;
++            const cudaError_t status = cudaMallocHost(&allocation,2*bytes);
++            if (status == cudaSuccess) host = allocation;
++            else if (status == cudaErrorMemoryAllocation) cudaGetLastError();
++            else throw std::runtime_error(cudaGetErrorString(status));
++        }
++#endif
++        return host;
++    }
++};
 +
 +// One queue, one copy of each input tensor, regardless of how many products use it.
 +// The source tensors stay alive throughout the call. Pack in bounded host chunks.
@@ -167,8 +211,43 @@
 +
 +    void upload()
 +    {
++        UploadStage stage;
++        upload(stage);
++    }
++
++    void upload(UploadStage& stage)
++    {
 +        if (!count) return;
 +        GPU_Backend::allocate(&device, count, queue);
++        T* pinned = static_cast<T*>(stage.acquire(bytes()));
++        if (pinned)
++        {
++            const std::size_t capacity = UploadStage::bytes/sizeof(T);
++            std::size_t sent = 0, used = 0;
++            T* buffer = pinned;
++            const auto flush = [&]() {
++                if (!used) return;
++                if (sent) GPU_Backend::sync(queue);
++                GPU_Backend::upload(used,buffer,device+sent,queue);
++                sent += used;
++                used = 0;
++                buffer = buffer == pinned ? pinned + capacity : pinned;
++            };
++            for (const Mat* t : tensors)
++            {
++                for (std::size_t start = 0; start < t->data->size(); )
++                {
++                    const std::size_t n = std::min(capacity-used,t->data->size()-start);
++                    std::memcpy(buffer+used,t->ptr()+start,n*sizeof(T));
++                    start += n;
++                    used += n;
++                    if (used == capacity) flush();
++                }
++            }
++            flush();
++            GPU_Backend::sync(queue);
++            return;
++        }
 +        const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
 +        std::vector<T> buffer;
 +        buffer.reserve(capacity);
@@ -201,9 +280,10 @@
 +// left centres need the other orientation. Never split an individual sum.
 +template<class T, class Blocks, class First, class Cross, class Last>
 +void with_orientations(GPU_Backend::Queue queue, const Blocks& c, const Blocks& ct,
-+                       std::initializer_list<const Blocks*> shared,
++                       const Blocks& support, std::initializer_list<const Blocks*> shared,
 +                       First first, Cross cross, Last last)
 +{
++    UploadStage stage;
 +#ifdef RI_TEST_EXX_STREAM
 +    constexpr std::size_t resident_limit = 0;
 +    constexpr std::size_t row_limit = 1;
@@ -219,29 +299,35 @@
 +        if (data.bytes() + c_bytes <= resident_limit)
 +        {
 +            data.append(ct);
-+            data.upload();
++            data.upload(stage);
 +            first(data);
-+            cross(data, ct);
++            Blocks rows;
++            for (const auto& row : ct)
++                if (!Global_Func::find(support,row.first).empty()) rows.emplace(row);
++            if (!rows.empty()) cross(data,rows);
 +            last(data);
 +            return;
 +        }
-+        data.upload();
++        data.upload(stage);
 +        first(data);
 +        auto it = ct.begin();
 +        while (it != ct.end())
 +        {
-+            const auto begin = it;
++            // Only the left side is partitioned. The last diagonal
++            // still consumes the complete transposed right operand.
++            Blocks rows;
 +            std::size_t bytes = 0;
-+            do
++            for (; it != ct.end() && bytes < row_limit; ++it)
 +            {
++                if (Global_Func::find(support,it->first).empty()) continue;
++                rows.emplace(*it);
 +                for (const auto& item : it->second)
 +                    bytes += item.second.shape.get_shape_all() * sizeof(T);
-+                ++it;
-+            } while (it != ct.end() && bytes < row_limit);
-+            const Blocks rows(begin, it);
++            }
++            if (rows.empty()) break;
 +            TensorBuffer<T> part(queue, &data);
 +            part.append(rows);
-+            part.upload();
++            part.upload(stage);
 +            cross(part, rows);
 +        }
 +    }
@@ -254,7 +340,7 @@
 +    TensorBuffer<T> data(queue);
 +    data.append(ct);
 +    for (const auto* blocks : shared) data.append(*blocks);
-+    data.upload();
++    data.upload(stage);
 +    last(data);
 +}
 +
@@ -419,6 +505,12 @@
 +    bool panel_product(const TA& i, const Row& arow, Product& m, Result& out,
 +                       const Blocks& ds, Target target) const
 +    {
++        return panel_product(i,arow,m,out,ds,target,m.h_array_1.size());
++    }
++
++    bool panel_product(const TA& i, const Row& arow, Product& m, Result& out,
++                       const Blocks& ds, Target target, std::size_t products) const
++    {
 +        if (!std::is_same<T,double>::value && !std::is_same<T,std::complex<double>>::value)
 +            return false;
 +        if (arow.empty() || !m.totalSize) return false;
@@ -429,7 +521,7 @@
 +        const std::size_t limit = (96ul << 20) / sizeof(T);
 +        const std::size_t capacity = limit / (length + width);
 +        if (!capacity) return false;
-+        if (target == Target::intermediate && m.h_array_1.size() * 6 < columns.size() * arow.size())
++        if (target == Target::intermediate && products * 6 < columns.size() * arow.size())
 +            return false;
 +        std::size_t total = 0;
 +        for (const auto& ik : arow)
@@ -572,8 +664,23 @@
 +
 +    // The diagonal contractions have an independent three-index intermediate
 +    // for each (i,l). Split on i to bound its lifetime and device footprint.
++    using Reach = ReachableColumns<TA,TC>;
++
++    const Reach* prepare_columns(Reach& cache) const
++    {
++        const auto shift = [&](const Key& key, const TC& cell){ return shifted(key,cell); };
++        return cache.prepare(period,right,coulomb,shift) ? &cache : nullptr;
++    }
++
 +    void diagonal(bool first) const
 +    {
++        Reach temporary;
++        diagonal(first,temporary);
++    }
++
++    void diagonal(bool first, Reach& cache) const
++    {
++        const Reach* columns = first ? nullptr : prepare_columns(cache);
 +        for (const auto& row : left)
 +        {
 +            const TA& i = row.first;
@@ -581,7 +688,7 @@
 +            if (vrow.empty()) continue;
 +            Product m;
 +            if (first) build_il(i, vrow, m);
-+            else build_il_from_k(i, row.second, vrow, m);
++            else build_il_from_k(i, row.second, vrow, m, columns);
 +            if (!m.totalSize) continue;
 +            Result out;
 +            if (first) finish_kl(i, row.second, m, out);
@@ -693,13 +800,43 @@
 +        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, a.device, m.d_array_2, out.d_array);
 +    }
 +
-+    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m) const
++    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m, const Reach* columns) const
 +    {
++        // The panel kernel needs the distinct columns in first-use order
++        // and the number of products, but no per-product pointers or sizes.
++#ifdef __CUDA
++        if (columns)
++        {
++            std::vector<unsigned char> seen(columns->width(),0);
++            std::size_t products = 0;
++            for (const auto& ik : arow)
++            {
++                const Mat& A = ik.second;
++                for (const auto& kl : Global_Func::find(density,ik.first.first))
++                {
++                    const Key l = shifted(kl.first,ik.first.second);
++                    const std::size_t slot = columns->index(l);
++                    if (!columns->marked(i,slot)) continue;
++                    ++products;
++                    if (seen[slot]) continue;
++                    seen[slot] = 1;
++                    m.insert_1st(i,l,{kl.second.shape[1],A.shape[0],A.shape[1]});
++                    m.h_array_1.pop_back();
++                }
++            }
++            if (!products) return;
++            Result unused;
++            if (panel_product(i,arow,m,unused,density,Target::intermediate,products)) return;
++            // No allocations occur before panel eligibility is known.
++            // Reuse the column offsets and rebuild the original product order.
++        }
++#endif
 +        // Only l reached through some V(i,j) B(j,l) can consume M(i,l).
 +        std::set<Key> used;
-+        for (const auto& ij : vrow)
-+            for (const auto& jl : Global_Func::find(right, ij.first.first))
-+                used.insert(shifted(jl.first, ij.first.second));
++        if (!columns)
++            for (const auto& ij : vrow)
++                for (const auto& jl : Global_Func::find(right, ij.first.first))
++                    used.insert(shifted(jl.first, ij.first.second));
 +        Pointers<T> d, a;
 +        Dim_mnk dim;
 +        for (const auto& ik : arow)
@@ -708,7 +845,7 @@
 +            for (const auto& kl : Global_Func::find(density, ik.first.first))
 +            {
 +                const Key l = shifted(kl.first, ik.first.second);
-+                if (!used.count(l)) continue;
++                if (columns ? !columns->contains(i,l) : !used.count(l)) continue;
 +                const Mat& D = kl.second;
 +                d.host.push_back(data(D));
 +                a.host.push_back(data(A));
@@ -719,7 +856,7 @@
 +        if (!m.totalSize) return;
 +#ifdef __CUDA
 +        Result unused;
-+        if (panel_product(i, arow, m, unused, density, Target::intermediate)) return;
++        if (!columns && panel_product(i, arow, m, unused, density, Target::intermediate)) return;
 +#endif
 +        d.upload(queue);
 +        a.upload(queue);
@@ -784,6 +921,9 @@
 +    template<class Progress, class Consume>
 +    void gradient_v(const SparseExx& other, bool cross, Progress& progress, Consume consume) const
 +    {
++        // dV has its own support, independent of the screened V.
++        Reach local;
++        const Reach* columns = cross ? nullptr : prepare_columns(local);
 +        for (auto it = left.begin(); it != left.end(); ++it, progress.advance())
 +        {
 +            const auto& row = *it;
@@ -803,7 +943,7 @@
 +            }
 +            else
 +            {
-+                build_il_from_k(i, row.second, vrow, m);
++                build_il_from_k(i, row.second, vrow, m, columns);
 +                if (!m.totalSize) continue;
 +                diagonal_v(i, vrow, m, other.density, out);
 +            }
@@ -1090,6 +1230,109 @@
 +    return true;
 +}
 +
++inline bool agree_exx(bool local, bool split, MPI_Comm comm)
++{
++    int ok = local;
++    if (split) MPI_Wrapper::mpi_allreduce(ok, MPI_MIN, comm);
++    return ok != 0;
++}
++
++// The input maps must still contain both ends here. Check every stored
++// element before partitioning V, including self-inverse periodic images.
++template<class Blocks, class TC>
++bool check_real_blocks(const Blocks& blocks, const TC& period, bool coefficients)
++{
++    using namespace Array_Operator;
++    using Row = typename Blocks::value_type;
++    std::vector<const Row*> rows;
++    for (const auto& row : blocks) rows.push_back(&row);
++    int valid = 1;
++#pragma omp parallel for schedule(dynamic) reduction(&:valid)
++    for (std::size_t r = 0; r < rows.size(); ++r)
++    {
++        const auto& row = *rows[r];
++        for (const auto& item : row.second)
++        {
++            const auto& a = item.second;
++            if (!a.data || !a.data->size() || a.shape.size() != (coefficients ? 3 : 2) ||
++                a.shape.get_shape_all() != a.data->size())
++            {
++                valid = 0;
++                continue;
++            }
++            if (coefficients)
++            {
++                for (std::size_t n = 0; n < a.data->size(); ++n)
++                    valid &= std::isfinite(a.ptr()[n]);
++                continue;
++            }
++            const auto& key = item.first;
++            const auto& b = Global_Func::find(blocks,key.first,
++                std::make_pair(row.first,(-key.second) % period));
++            if (!b.data || b.shape.size() != 2 || b.shape[0] != a.shape[1] ||
++                b.shape[1] != a.shape[0] || b.data->size() != a.data->size())
++            {
++                valid = 0;
++                continue;
++            }
++            for (std::size_t i = 0; i < a.shape[0]; ++i)
++                for (std::size_t j = 0; j < a.shape[1]; ++j)
++                {
++                    const double x = a.ptr()[i*a.shape[1]+j];
++                    const double y = b.ptr()[j*a.shape[0]+i];
++                    const double scale = std::max({1.,std::abs(x),std::abs(y)});
++                    valid &= std::isfinite(x) && std::isfinite(y) && std::abs(x-y) <= 1e-12*scale;
++                }
++        }
++    }
++    return valid != 0;
++}
++
++template<class Real, class Blocks, class TC>
++bool symmetric_exx(const Blocks& c, std::initializer_list<const Blocks*> matrices,
++                   const TC& period, bool split, MPI_Comm comm)
++{
++    if (!split && MPI_Wrapper::mpi_get_size(comm) != 1) return false;
++    bool valid = std::is_same<Real,double>::value && check_real_blocks(c,period,true);
++    for (const auto* m : matrices)
++        valid = valid && check_real_blocks(*m,period,false);
++    return agree_exx(valid,split,comm);
++}
++
++// Only the sum over centres obeys the adjoint relation. Linearity lets
++// each rank add its contribution and its transpose before the energy dot.
++template<class Real, class Blocks, class TC>
++void add_cross_pair(Blocks& h, const Blocks& cross, const TC& period)
++{
++    using namespace Array_Operator;
++    for (const auto& row : cross)
++        for (const auto& item : row.second)
++        {
++            const auto& key = item.first;
++            const auto& g = item.second;
++            auto& a = h[row.first][key];
++            auto& b = h[key.first][{row.first,(-key.second) % period}];
++            const std::size_t m = g.shape[0], n = g.shape[1];
++            if (a.empty()) a = Tensor<Real>({m,n});
++            if (b.empty()) b = Tensor<Real>({n,m});
++            for (std::size_t i = 0; i < m; ++i)
++                for (std::size_t j = 0; j < n; ++j)
++                {
++                    const Real value = g.ptr()[i*n+j];
++                    a.ptr()[i*n+j] += value;
++                    b.ptr()[j*m+i] += value;
++                }
++        }
++}
++
++#ifdef RI_TEST_EXX_STREAM
++inline bool& used_cross_pair()
++{
++    static bool enabled = false;
++    return enabled;
++}
++#endif
++
 +// Use the real double-precision kernels only for exactly real inputs.
 +// Even a single nonzero imaginary component selects the full complex path.
 +template<class TA, class TC, class T>
@@ -1110,12 +1353,20 @@
 +    using Block = Label::ab;
 +    const auto& C = wrapper(Block::a).Ds_ab;
 +    const auto& D = wrapper(Block::a1b1).Ds_ab;
-+    if (&C != &wrapper(Block::b).Ds_ab || &D != &wrapper(Block::a1b2).Ds_ab ||
-+        &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
++    const bool shared = &C == &wrapper(Block::b).Ds_ab && &D == &wrapper(Block::a1b2).Ds_ab &&
++                        &D == &wrapper(Block::a2b1).Ds_ab && &D == &wrapper(Block::a2b2).Ds_ab;
 +    Blocks c, v, d, h;
 +    auto& cp = wrapper(Block::a);
-+    if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
-+        return false;
++#ifdef RI_TEST_EXX_STREAM
++    used_cross_pair() = false;
++#endif
++    const bool real = shared && unpack_real(D,d) && geometry_blocks(cp,c) &&
++                      geometry_blocks(wrapper(Block::a0b0),v);
++    if (!agree_exx(real,cp.split_centres,comm)) return false;
++    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
++#ifdef RI_TEST_EXX_STREAM
++    used_cross_pair() = paired;
++#endif
 +    // Every contraction starts with a V row. Removing other ranks' rows
 +    // partitions all four terms without splitting any inner product.
 +    if (cp.split_centres)
@@ -1132,7 +1383,7 @@
 +    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
 +    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    using Buffer = TensorBuffer<Real>;
-+    with_orientations<Real>(queue, c, ct, {&v, &d},
++    with_orientations<Real>(queue, c, ct, v, {&v, &d},
 +        [&](const Buffer& data) {
 +            Engine first{period, queue, data, c, c, v, d, h, Real(1)};
 +#ifdef __CUDA
@@ -1147,12 +1398,14 @@
 +#endif
 +        },
 +        [&](const Buffer& data, const Blocks& rows) {
-+            Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
-+            mixed.crossed(true);
++            Blocks cross;
++            Engine mixed{period, queue, data, rows, c, v, d, paired ? cross : h, Real(1)};
++            if (!paired) mixed.crossed(true);
 +            mixed.crossed(false);
++            if (paired) add_cross_pair<Real>(h,cross,period);
 +        },
 +        [&](const Buffer& data) {
-+            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
++            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
 +        });
 +    for (const auto& row : h)
 +        for (const auto& item : row.second)
@@ -1432,7 +1685,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,317 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1465,6 +1718,7 @@
 +    const Blocks& Y0;
 +
 +    const Blocks* transpose = nullptr;
++    bool reuse = false;
 +
 +    // Complex derivatives retain the original dot product.
 +    static Tensor<T> expand(const Tensor<T>& g) { return g; }
@@ -1562,28 +1816,34 @@
 +        Blocks unused;
 +        const Engine x{exx.period, queue, data, support, C, V, X, unused, U(1)};
 +        const Engine y{exx.period, queue, data, support, C, V, Y, unused, U(1)};
-+        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain) {
++        const auto apply = [&](const TA& i, const Key& k, const Mat& g, bool on_center, bool strain, bool crossed) {
 +            Projection projection{g};
-+            for (std::size_t n = 0; n < derivatives.size(); ++n)
-+            {
-+                const bool is_strain = n >= N;
-+                if (is_strain ? !strain : !force) continue;
-+                T value;
-+                if (!projection.get(*derivatives[n],i,k,n,value)) continue;
-+                if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
-+                else if (on_center) exx.force[n][i] += value;
-+                else exx.force[n][k.first] -= value;
-+            }
++            const auto project = [&](bool include_strain) {
++                for (std::size_t n = 0; n < derivatives.size(); ++n)
++                {
++                    const bool is_strain = n >= N;
++                    if (is_strain ? !include_strain : !force) continue;
++                    T value;
++                    if (!projection.get(*derivatives[n],i,k,n,value)) continue;
++                    if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
++                    else if (on_center) exx.force[n][i] += value;
++                    else exx.force[n][k.first] -= value;
++                }
++            };
++            project(strain);
++            // Swapping the ends keeps both force signs and diagonal
++            // strain flags. Each crossed strain appears in just one pass.
++            if (reuse) project(crossed ? !strain : strain);
 +        };
 +        // Only the first diagonal term and one crossed orientation enter
 +        // the strain derivative. Share these with the force calculation.
-+        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
++        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true,false); });
 +        if (force)
-+            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
++            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false,false); });
 +        if (force || reverse)
-+            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
++            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse,true); });
 +        if (force || !reverse)
-+            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
++            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse,true); });
 +    }
 +
 +    // Derivatives of the screened Coulomb interaction have support
@@ -1618,7 +1878,7 @@
 +        using Buffer = TensorBuffer<U>;
 +        // Here the diagonal needs Ct rather than C. Finish it after
 +        // streaming the left Ct rows for the two mixed contractions.
-+        with_orientations<U>(queue, C, Ct, {&X, &Y},
++        with_orientations<U>(queue, C, Ct, support, {&X, &Y},
 +            [](const Buffer&) {},
 +            [&](const Buffer& data, const Blocks& rows) {
 +                const Engine xb{exx.period, queue, data, rows, C, support, X, unused, U(1)};
@@ -1671,20 +1931,34 @@
 +            collect(dc[n]->real_blocks, c_support);
 +            collect(dv[n]->real_blocks, v_support);
 +        }
-+        // Both orientations visit every supported C centre. The V derivative
-+        // walks C rows, including rows split between device uploads.
-+        const std::size_t c_passes = force ? 8 : 4;
-+        const std::size_t v_passes = 1 + (force ? 2 : 0) + (stress ? 1 : 0);
++        // Mixed terms visit only dV-supported left rows. The diagonal
++        // traverses all nonempty Ct rows, including those without dV.
++        const std::size_t c_passes = force && !reuse ? 8 : 4;
++        std::size_t v_steps = 0;
++        for (const auto& row : C)
++        {
++            if (row.second.empty()) continue;
++            v_steps += force + stress;
++            if (v_support.count(row.first)) v_steps += 1 + force;
++        }
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
 +        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
-+        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
++        ExxProgress progress(label, c_passes * c_support.size() + v_steps,
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
-+        coefficients(true, dc, c_support, progress);
++        if (!reuse) coefficients(true, dc, c_support, progress);
 +        coulomb(dv, v_support, progress);
 +        progress.finish();
 +    }
 +};
++
++#ifdef RI_TEST_EXX_STREAM
++inline bool& used_gradient_pair()
++{
++    static bool enabled = false;
++    return enabled;
++}
++#endif
 +
 +template<class TA, class Cell, std::size_t N, class T>
 +struct ExxGradient
@@ -1697,6 +1971,9 @@
 +
 +    void evaluate(bool forces, bool strains) const
 +    {
++#ifdef RI_TEST_EXX_STREAM
++        used_gradient_pair() = false;
++#endif
 +        using Real = Global_Func::To_Real_t<T>;
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
@@ -1706,10 +1983,16 @@
 +        {
 +            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
 +            typename Kernel::Blocks c, v, x, y;
-+            if (unpack_real(X,x) && unpack_real(Y,y) &&
-+                geometry_blocks(cp,c) && geometry_blocks(vp,v))
++            const bool real = unpack_real(X,x) && unpack_real(Y,y) &&
++                              geometry_blocks(cp,c) && geometry_blocks(vp,v);
++            if (agree_exx(real,cp.split_centres,exx.mpi_comm))
 +            {
-+                Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose}.run();
++                const bool reuse = forces && strains &&
++                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
++#ifdef RI_TEST_EXX_STREAM
++                used_gradient_pair() = reuse;
++#endif
++                Kernel{exx,names,forces,strains,c,v,x,y,&cp.real_transpose,reuse}.run();
 +                return;
 +            }
 +        }
@@ -1732,7 +2015,108 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -24,6 +27,85 @@
+@@ -16,6 +19,100 @@
+ namespace RI
+ {
+ 
++// Only the layout of V and the right C determines which (i,l) columns
++// can be consumed. Keep the exact key lists, never density data or pointers.
++template<class TA, class TC>
++class ReachableColumns
++{
++    using Key = std::pair<TA,TC>;
++    TC period{};
++    std::size_t atoms = 0, columns = 0;
++    std::vector<unsigned> right_keys, interaction_keys;
++    std::vector<unsigned char> marks;
++    unsigned char generation = 0;
++
++    template<class Blocks>
++    bool layout(const Blocks& blocks, std::vector<unsigned>& keys) const
++    {
++        for (const auto& row : blocks)
++        {
++            if (std::size_t(row.first) >= atoms) return false;
++            for (const auto& item : row.second)
++            {
++                const std::size_t col = index(item.first);
++                if (col >= columns) return false;
++                keys.push_back(unsigned(row.first*columns + col));
++            }
++        }
++        return true;
++    }
++
++public:
++    // Return the sentinel for endpoints outside the compact numbering.
++    std::size_t index(const Key& key) const
++    {
++        std::size_t col = key.first;
++        if (col >= atoms) return columns;
++        for (std::size_t d = 0; d < period.size(); ++d)
++        {
++            const std::size_t cell = key.second[d] + period[d]/2;
++            if (cell >= std::size_t(period[d])) return columns;
++            col = col*period[d] + cell;
++        }
++        return col;
++    }
++
++    template<class Blocks, class Shift>
++    bool prepare(const TC& p, const Blocks& right, const Blocks& interaction, Shift shift)
++    {
++        constexpr std::size_t limit = 4ul << 20;
++        const std::size_t n = right.size();
++        if (!std::is_integral<TA>::value || !std::is_integral<typename TC::value_type>::value ||
++            !n || n > limit/n) return false;
++        std::size_t width = n;
++        for (const auto count : p)
++        {
++            if (count <= 0 || width > limit/n/count) return false;
++            width *= count;
++        }
++        if (period != p || atoms != n)
++        {
++            period = p;
++            atoms = n;
++            columns = width;
++            marks.assign(n*width,0);
++            generation = 0;
++        }
++        std::vector<unsigned> c, v;
++        if (!layout(right,c) || !layout(interaction,v)) return false;
++        if (generation && c == right_keys && v == interaction_keys) return true;
++        right_keys.swap(c);
++        interaction_keys.swap(v);
++        if (++generation == 0)
++        {
++            std::fill(marks.begin(),marks.end(),0);
++            ++generation;
++        }
++        for (const auto& row : interaction)
++            for (const auto& ij : row.second)
++                for (const auto& jl : right.at(ij.first.first))
++                    marks[row.first*columns + index(shift(jl.first,ij.first.second))] = generation;
++        return true;
++    }
++
++    std::size_t width() const { return columns; }
++
++    bool contains(TA i, const Key& key) const
++    {
++        return marked(i,index(key));
++    }
++
++    bool marked(TA i, std::size_t col) const
++    {
++        return col < columns && marks[i*columns + col] == generation;
++    }
++};
++
+ template<typename TA, typename TC, typename Tdata>
+ struct Data_Pack
+ {
+@@ -24,6 +121,87 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -1752,6 +2136,7 @@
 +    std::map<TA, std::map<TAC, RealTensor>> real_blocks;
 +
 +    decltype(real_blocks) real_transpose;
++    ReachableColumns<TA,TC> diagonal_columns;
 +
 +    void compact_derivatives(DerivativeCache& shared)
 +    {
@@ -1796,6 +2181,7 @@
 +    void materialize_blocks()
 +    {
 +        real_transpose.clear();
++        diagonal_columns = {};
 +        for (const auto& row : real_blocks)
 +            for (const auto& item : row.second)
 +            {
@@ -1818,7 +2204,7 @@
  };
  
  
-@@ -40,6 +122,17 @@
+@@ -40,6 +218,17 @@
  		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
@@ -1838,7 +2224,7 @@
  };
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -68,6 +68,11 @@
+@@ -68,6 +68,12 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
@@ -1847,6 +2233,7 @@
 +    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
 +	this->data_pool[save_name].real_transpose.clear();
++    this->data_pool[save_name].diagonal_columns = {};
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
  	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);

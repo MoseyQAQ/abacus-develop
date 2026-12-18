@@ -19,6 +19,175 @@ using Tensor = RI::Tensor<Scalar>;
 using Exchange = RI::Exx<int, int, 3, Scalar>;
 using Map = std::map<int, std::map<Exchange::TAC, Tensor>>;
 
+// 独立按轨道求和，检验第二个对角项以及 dV 的系数。R=-1 与 -1
+// 相加时必须折回 +1。稀疏例仅一个 k 行有 D，触发逐块回退。
+void check_diagonal_columns()
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    using Mat = Engine::Mat;
+    const Exchange::TC period{3,1,1};
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    Engine::Reach cache;
+    const auto tensor = [](RI::Shape_Vector shape, int shift) {
+        Mat t(shape);
+        for (std::size_t n=0; n<t.data->size(); ++n) t.ptr()[n] = std::sin(shift+0.7*n);
+        return t;
+    };
+    const auto orbitals = [](int a) { return std::size_t(2 + a%2); };
+    const auto fold = [](int r) { return (r+4)%3-1; };
+    for (bool sparse : {false,true})
+    {
+        Blocks left, right, v, d, h, dv;
+        const int j = sparse ? 0 : 1;
+        const Engine::Key ij{j,{-1,0,0}};
+        for (int k=0; k<8; ++k)
+        {
+            left[0][{k,{-1,0,0}}] = tensor({2,3,orbitals(k)},k);
+            right[k]; // 也保留空行
+            if (sparse && k) continue;
+            for (int l=0; l<2; ++l)
+                for (int r=-1; r<=1; ++r)
+                    d[k][{l,{r,0,0}}] = tensor({orbitals(k),orbitals(l)},3*k+l+r);
+        }
+        v[0][ij] = tensor({3,2},4);
+        for (int l=0; l<2; ++l)
+            for (int r=-1; r<=0; ++r)
+                right[j][{l,{r,0,0}}] = tensor({orbitals(j),2,orbitals(l)},5+l+r);
+        RI::GPU_Data::TensorBuffer<double> data(queue);
+        for (const Blocks* blocks : {&left,&right,&v,&d}) data.append(*blocks);
+        data.upload();
+        const Engine engine{period,queue,data,left,right,v,d,h,1.0};
+        const auto* columns = engine.prepare_columns(cache);
+        if (!columns || !columns->contains(0,{1,{1,0,0}}) || columns->contains(0,{1,{0,0,0}}))
+            throw std::runtime_error("Unexpected reachable columns");
+        Engine::Product m;
+        engine.build_il_from_k(0,left.at(0),v.at(0),m,columns);
+        if (!m.totalSize || bool(m.d_array_1)!=sparse)
+            throw std::runtime_error("Wrong intermediate panel selection");
+        if (m.h_array_1.size() != (sparse ? 4u : 0u))
+            throw std::runtime_error("Unexpected per-product pointer list");
+        // 与原集合路径核对列次序、偏移和中间量，包括只出现一次的列。
+        Engine::Product original;
+        engine.build_il_from_k(0,left.at(0),v.at(0),original,nullptr);
+        if (original.totalSize != m.totalSize || original.ptrList.at(0).size()!=m.ptrList.at(0).size())
+            throw std::runtime_error("Intermediate column count changed");
+        for (const auto& item : original.ptrList.at(0))
+            if (item.second.pos!=m.ptrList.at(0).at(item.first).pos)
+                throw std::runtime_error("Intermediate column offset changed");
+        std::vector<double> base(m.totalSize), actual(m.totalSize);
+        RI::GPU_Backend::download(m.totalSize,original.d_data,base.data(),queue);
+        RI::GPU_Backend::download(m.totalSize,m.d_data,actual.data(),queue);
+        RI::GPU_Backend::sync(queue);
+        for (std::size_t n=0; n<m.totalSize; ++n)
+            if (!(std::abs(base[n]-actual[n]) < 1e-12))
+                throw std::runtime_error("Intermediate column value changed");
+        Engine::Result out, grad;
+        engine.finish_ij(0,v.at(0),m,out);
+        out.download(h,queue,1.0);
+        engine.diagonal_v(0,v.at(0),m,d,grad);
+        grad.download(dv,queue,1.0);
+        Mat ref_h({2,orbitals(j)}), ref_v({3,2});
+        for (const auto& ik : left.at(0))
+        {
+            const int k = ik.first.first;
+            if (!d.count(k)) continue;
+            for (const auto& jl : right.at(j))
+            {
+                const int l = jl.first.first;
+                const int r = fold(fold(ij.second[0]+jl.first.second[0])-ik.first.second[0]);
+                const Mat& density = d.at(k).at({l,{r,0,0}});
+                for (std::size_t a=0; a<2; ++a)
+                    for (std::size_t b=0; b<orbitals(j); ++b)
+                        for (std::size_t p=0; p<3; ++p)
+                            for (std::size_t q=0; q<2; ++q)
+                                for (std::size_t u=0; u<orbitals(k); ++u)
+                                    for (std::size_t w=0; w<orbitals(l); ++w)
+                                    {
+                                        const double x = ik.second(a,p,u)*jl.second(b,q,w)*density(u,w);
+                                        ref_h(a,b) += x*v.at(0).at(ij)(p,q);
+                                        ref_v(p,q) += x*d.at(0).at(ij)(a,b);
+                                    }
+            }
+        }
+        const auto compare = [&](const Mat& ref, const Blocks& result) {
+            const Mat& value = result.at(0).at(ij);
+            if (result.size()!=1 || result.at(0).size()!=1 || !RI::same_shape(ref,value))
+                throw std::runtime_error("Unexpected diagonal result layout");
+            for (std::size_t n=0; n<ref.data->size(); ++n)
+                if (!(std::abs(ref.ptr()[n]-value.ptr()[n]) < 1e-11))
+                    throw std::runtime_error("Incorrect diagonal contraction");
+        };
+        compare(ref_h,h);
+        compare(ref_v,dv);
+
+        // 仅构造尺寸描述，不为超限面板分配显存。
+        Engine::Product huge;
+        huge.insert_1st(0,ij,{(96ul<<20)/sizeof(double),2,3});
+        Engine::Result unused;
+        if (engine.panel_product(0,left.at(0),huge,unused,d,Engine::Target::intermediate))
+            throw std::runtime_error("Oversized panel accepted");
+        Blocks empty;
+        for (int turn=0; turn<260; ++turn)
+        {
+            const Blocks& interaction = turn%2 ? v : empty;
+            const Engine variant{period,queue,data,left,right,interaction,d,h,1.0};
+            if (!variant.prepare_columns(cache) || cache.contains(0,{1,{1,0,0}})!=bool(turn%2))
+                throw std::runtime_error("Stale support after interaction change");
+        }
+    }
+    std::cout << "diag2 and dV reference checks passed" << std::endl;
+}
+
+// 强制逐行上传。某一端完全没有交叉项时，末次对角仍需要完整 Ct。
+void check_orientations()
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    Blocks c, v, dv;
+    for (int i=0; i<5; ++i)
+    {
+        Engine::Mat t({3,2,3});
+        for (std::size_t n=0; n<t.data->size(); ++n) t.ptr()[n] = i*100+n;
+        c[i][{i,{0,0,0}}] = t;
+        if (!rank && !(i%2)) v[i] = c[i];
+        if (i%2) dv[i] = c[i];
+    }
+    const Blocks ct = RI::LRI_Cal_Aux::cal_Ds_transpose(c);
+    using Buffer = RI::GPU_Data::TensorBuffer<double>;
+    const auto verify = [&](const Buffer& data,const Blocks& blocks) {
+        for (const auto& row : blocks)
+            for (const auto& item : row.second)
+            {
+                const auto& t = item.second;
+                std::vector<double> host(t.data->size());
+                RI::GPU_Backend::download(host.size(),data(t),host.data(),queue);
+                RI::GPU_Backend::sync(queue);
+                if (!std::equal(host.begin(),host.end(),t.ptr()))
+                    throw std::runtime_error("Staged tensor changed");
+            }
+    };
+    for (const Blocks* support : {&v,&dv})
+    {
+        std::set<int> seen;
+        RI::GPU_Data::with_orientations<double>(queue,c,ct,*support,{},
+            [&](const Buffer& data){ verify(data,c); },
+            [&](const Buffer& data,const Blocks& rows){
+                if (rows.size()!=1 || !support->count(rows.begin()->first) ||
+                    !seen.insert(rows.begin()->first).second)
+                    throw std::runtime_error("Incorrect mixed batch");
+                verify(data,c);
+                verify(data,rows);
+            },
+            [&](const Buffer& data){ verify(data,ct); });
+        if (seen.size()!=support->size()) throw std::runtime_error("Missing mixed row");
+    }
+}
+
 void check_screening()
 {
     Tensor block({2,2});
@@ -264,7 +433,56 @@ void check_crossed(const Map& input, int rank)
     }
 }
 
-void check(bool real_geometry, bool real_density)
+// 偶周期的半周期像等于自身。即使块全零也不能省略配对键。
+void check_pair_gate()
+{
+    using Blocks = RI::GPU_Data::SparseExx<int,Exchange::TC,double>::Blocks;
+    const Exchange::TC period{2,1,1};
+    const Exchange::TAC self{0,{-1,0,0}}, other{1,{-1,0,0}};
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    Blocks c, v, d;
+    c[0][self] = RI::Tensor<double>({1,2,2});
+    v[0][self] = RI::Tensor<double>({2,2});
+    v[0][other] = RI::Tensor<double>({2,3});
+    v[1][self] = RI::Tensor<double>({3,2});
+    d[0][self] = RI::Tensor<double>({2,2});
+    const auto expect = [&](bool ok) {
+        if (RI::GPU_Data::symmetric_exx<double>(c,{&v,&d},period,true,MPI_COMM_WORLD) != ok)
+            throw std::runtime_error("Incorrect collective EXX symmetry decision");
+    };
+    expect(true);
+    if (!rank) v[1].erase(self);
+    expect(false);
+    if (!rank) v[1][self] = RI::Tensor<double>({2,3});
+    expect(false);
+    if (!rank) v[1][self] = RI::Tensor<double>({3,2});
+    if (!rank) v[0][other](1,2) = 5e-13;
+    expect(true);
+    if (!rank) v[0][other](1,2) = 2e-12;
+    expect(false);
+    v[0][other](1,2) = 0;
+    if (!rank) d[0][self](1,0) = std::numeric_limits<double>::infinity();
+    expect(false);
+    d[0][self](1,0) = 0;
+    if (!rank) c[0][self].ptr()[3] = std::numeric_limits<double>::quiet_NaN();
+    expect(false);
+    Blocks cross, h;
+    cross[0][self] = RI::Tensor<double>({2,2});
+    cross[0][self](0,1) = 5;
+    cross[0][self](1,1) = -3;
+    cross[0][other] = RI::Tensor<double>({2,3});
+    cross[0][other](1,2) = 4;
+    h[0][self] = RI::Tensor<double>({2,2});
+    h[0][self](1,0) = 2;
+    RI::GPU_Data::add_cross_pair<double>(h,cross,period);
+    if (h.at(0).at(self)(0,1) != 5 || h.at(0).at(self)(1,0) != 7 ||
+        h.at(0).at(self)(1,1) != -6 || h.at(0).at(other)(1,2) != 4 || h.at(1).at(self)(2,1) != 4)
+        throw std::runtime_error("Incorrect periodic cross pair");
+}
+
+enum class PairCase { random, symmetric, one_sided };
+
+void check(bool real_geometry, bool real_density, PairCase pair = PairCase::random)
 {
     Exchange exx;
     const std::map<int, Exchange::Tatom_pos> atoms{{0,{0,0,0}}, {1,{0.2,0.4,0.3}}};
@@ -301,8 +519,28 @@ void check(bool real_geometry, bool real_density)
     };
     const Map original = generate('C', 0);
     exx.set_Cs(original,0);
-    const Map v = generate('V',1);
-    const Map d = generate('D',2);
+    Map v = generate('V',1);
+    Map d = generate('D',2);
+    const Exchange::TAC perturbed{1,{0,0,0}};
+    if (pair != PairCase::random)
+    {
+        const auto fill = [](Map& blocks, const std::array<size_t,2>& dims, bool density) {
+            for (int a = 0; a < 2; ++a)
+                for (int b = 0; b < 2; ++b)
+                    for (int r = -1; r <= 1; ++r)
+                    {
+                        Tensor t({dims[a],dims[b]});
+                        const double scale = density && a != b && !r ? 0.001 : 0.25;
+                        for (int i = 0; i < int(dims[a]); ++i)
+                            for (int j = 0; j < int(dims[b]); ++j)
+                                t(i,j) = scale * std::cos(0.7*(7*(a-b)+i-j+2*r));
+                        blocks[a][{b,{r,0,0}}] = std::move(t);
+                    }
+        };
+        fill(v,aux,false);
+        fill(d,basis,true);
+        if (pair == PairCase::one_sided) v[0][perturbed].ptr()[0] += 0.05;
+    }
     exx.set_Vs(v,0);
     exx.set_Ds(d,0.01);
     std::array<Map,3> dc, dv;
@@ -324,11 +562,22 @@ void check(bool real_geometry, bool real_density)
     const auto evaluate = [&](RI::LRI_Cal_Mode mode, bool joint)
     {
         exx.lri.cal_mode = mode;
+        // 仅在 H 收缩时让进程 1 持有未扰动的副本。被扰动行由进程 0 负责。
+        const bool gpu_mode = mode == RI::LRI_Cal_Mode::GPU;
+        auto& real_v = exx.lri.data_pool.at("Vs_").real_blocks;
+        const bool clean_copy = gpu_mode && rank == 1 && pair == PairCase::one_sided;
+        const double saved = clean_copy ? real_v.at(0).at(perturbed).ptr()[0] : 0;
+        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved - 0.05;
         exx.cal_Hs();
+        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved;
+        if (gpu_mode && RI::GPU_Data::used_cross_pair() != (pair == PairCase::symmetric))
+            throw std::runtime_error("Unexpected EXX crossed path");
         if (joint)
         {
             const std::array<std::string, 5> names{};
             RI::GPU_Data::ExxGradient<int, int, 3, Scalar>{exx, names, true}.evaluate(true, true);
+            if (RI::GPU_Data::used_gradient_pair() != (pair == PairCase::symmetric))
+                throw std::runtime_error("Unexpected gradient orientation reuse");
         }
         else
         {
@@ -383,7 +632,7 @@ void check(bool real_geometry, bool real_density)
             reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
             throw std::runtime_error("Incorrect V communication");
         require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
-        if (real_geometry && real_density) check_crossed(original,rank);
+        if (real_geometry && real_density && pair == PairCase::random) check_crossed(original,rank);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);
         for (auto& entry : exx.lri.data_pool)
@@ -446,6 +695,38 @@ void check(bool real_geometry, bool real_density)
         }
     }
     const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    if (pair == PairCase::symmetric)
+    {
+        // 只在进程 0 改动筛选掉的密度块。H 输入仍对称，dC 必须两端回退。
+        using Kernel = RI::GPU_Data::GradientKernel<int,int,3,Scalar,double>;
+        const std::array<std::string,5> names{};
+        auto& cp = exx.lri.data_pool.at("Cs_");
+        auto& vp = exx.lri.data_pool.at("Vs_");
+        const auto& screened = exx.lri.data_pool.at("Ds_").Ds_ab;
+        auto& full = exx.post_2D.saves.at("Ds_");
+        if (screened.at(0).count(perturbed)) throw std::runtime_error("Expected a screened density block");
+        Scalar& entry = full.at(0).at(perturbed).ptr()[0];
+        const Scalar saved = entry;
+        if (!rank) entry += 0.05;
+        Kernel::Blocks x, y;
+        if (!RI::GPU_Data::unpack_real(screened,x) || !RI::GPU_Data::unpack_real(full,y))
+            throw std::runtime_error("Expected real densities");
+        Kernel{exx,names,true,true,cp.real_blocks,vp.real_blocks,x,y,&cp.real_transpose,false}.run();
+        const auto force = exx.force;
+        const auto stress = exx.stress.copy();
+        RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,true}.evaluate(true,true);
+        entry = saved;
+        if (RI::GPU_Data::used_gradient_pair()) throw std::runtime_error("Asymmetric full D accepted");
+        for (int a = 0; a < 3; ++a)
+        {
+            for (const auto& f : force[a])
+                if (!(std::abs(exx.force[a].at(f.first)-f.second) <= 1e-11))
+                    throw std::runtime_error("Fallback force mismatch");
+            for (int b = 0; b < 3; ++b)
+                if (!(std::abs(exx.stress(a,b)-stress(a,b)) <= 1e-11))
+                    throw std::runtime_error("Fallback strain mismatch");
+        }
+    }
     const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
     double error = 0;
     for (const auto* result : {&gpu, &joint, &compact, &packed, &restored})
@@ -465,7 +746,7 @@ void check(bool real_geometry, bool real_density)
         }
     }
     std::cout << "rank=" << rank << " real_geometry=" << real_geometry << " real_density=" << real_density
-              << " entries=" << cpu.size() << " max_error=" << error << std::endl;
+              << " pair_case=" << int(pair) << " entries=" << cpu.size() << " max_error=" << error << std::endl;
     if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
 }
 
@@ -620,6 +901,7 @@ int main(int argc, char **argv)
     if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
     if (ranks == 1)
     {
+        check_diagonal_columns();
         check_screening();
         check_local_exchange();
         check_time_reversal();
@@ -632,6 +914,10 @@ int main(int argc, char **argv)
     {
         check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
     }
+    check_orientations();
+    check_pair_gate();
+    check(true, true, PairCase::symmetric);
+    check(true, true, PairCase::one_sided);
     check(true, true);
     check(true, false);
     check(false, false);
