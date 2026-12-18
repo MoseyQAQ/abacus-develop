@@ -140,6 +140,54 @@ void check_diagonal_columns()
     std::cout << "diag2 and dV reference checks passed" << std::endl;
 }
 
+// 强制逐行上传。某一端完全没有交叉项时，末次对角仍需要完整 Ct。
+void check_orientations()
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    Blocks c, v, dv;
+    for (int i=0; i<5; ++i)
+    {
+        Engine::Mat t({3,2,3});
+        for (std::size_t n=0; n<t.data->size(); ++n) t.ptr()[n] = i*100+n;
+        c[i][{i,{0,0,0}}] = t;
+        if (!rank && !(i%2)) v[i] = c[i];
+        if (i%2) dv[i] = c[i];
+    }
+    const Blocks ct = RI::LRI_Cal_Aux::cal_Ds_transpose(c);
+    using Buffer = RI::GPU_Data::TensorBuffer<double>;
+    const auto verify = [&](const Buffer& data,const Blocks& blocks) {
+        for (const auto& row : blocks)
+            for (const auto& item : row.second)
+            {
+                const auto& t = item.second;
+                std::vector<double> host(t.data->size());
+                RI::GPU_Backend::download(host.size(),data(t),host.data(),queue);
+                RI::GPU_Backend::sync(queue);
+                if (!std::equal(host.begin(),host.end(),t.ptr()))
+                    throw std::runtime_error("Staged tensor changed");
+            }
+    };
+    for (const Blocks* support : {&v,&dv})
+    {
+        std::set<int> seen;
+        RI::GPU_Data::with_orientations<double>(queue,c,ct,*support,{},
+            [&](const Buffer& data){ verify(data,c); },
+            [&](const Buffer& data,const Blocks& rows){
+                if (rows.size()!=1 || !support->count(rows.begin()->first) ||
+                    !seen.insert(rows.begin()->first).second)
+                    throw std::runtime_error("Incorrect mixed batch");
+                verify(data,c);
+                verify(data,rows);
+            },
+            [&](const Buffer& data){ verify(data,ct); });
+        if (seen.size()!=support->size()) throw std::runtime_error("Missing mixed row");
+    }
+}
+
 void check_screening()
 {
     Tensor block({2,2});
@@ -754,6 +802,7 @@ int main(int argc, char **argv)
     {
         check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
     }
+    check_orientations();
     check(true, true);
     check(true, false);
     check(false, false);

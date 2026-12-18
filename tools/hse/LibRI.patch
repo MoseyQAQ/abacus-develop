@@ -111,13 +111,15 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1150 @@
+@@ -0,0 +1,1233 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
 +#include <algorithm>
++#include <cstring>
 +#include <typeinfo>
 +#ifdef __CUDA
++#include <cuda_runtime_api.h>
 +#include "source_lcao/module_ri/exx_tiles.h"
 +#endif
 +#include "../../global/Blas_Interface-Tensor.h"
@@ -130,6 +132,45 @@
 +
 +namespace RI {
 +namespace GPU_Data {
++
++// Reuse two bounded slots across all chunks of one orientation sweep.
++// Packing the next slot overlaps the outstanding copy on the DDLA stream.
++class UploadStage
++{
++    void* host = nullptr;
++    bool attempted = false;
++public:
++#ifdef RI_TEST_EXX_STREAM
++    static constexpr std::size_t bytes = 7*sizeof(double);
++#else
++    static constexpr std::size_t bytes = 16ul << 20;
++#endif
++    UploadStage() = default;
++    UploadStage(const UploadStage&) = delete;
++    UploadStage& operator=(const UploadStage&) = delete;
++    ~UploadStage()
++    {
++#ifdef __CUDA
++        if (host) cudaFreeHost(host);
++#endif
++    }
++
++    void* acquire(std::size_t size)
++    {
++#ifdef __CUDA
++        if (!attempted && size >= bytes)
++        {
++            attempted = true;
++            void* allocation = nullptr;
++            const cudaError_t status = cudaMallocHost(&allocation,2*bytes);
++            if (status == cudaSuccess) host = allocation;
++            else if (status == cudaErrorMemoryAllocation) cudaGetLastError();
++            else throw std::runtime_error(cudaGetErrorString(status));
++        }
++#endif
++        return host;
++    }
++};
 +
 +// One queue, one copy of each input tensor, regardless of how many products use it.
 +// The source tensors stay alive throughout the call. Pack in bounded host chunks.
@@ -168,8 +209,43 @@
 +
 +    void upload()
 +    {
++        UploadStage stage;
++        upload(stage);
++    }
++
++    void upload(UploadStage& stage)
++    {
 +        if (!count) return;
 +        GPU_Backend::allocate(&device, count, queue);
++        T* pinned = static_cast<T*>(stage.acquire(bytes()));
++        if (pinned)
++        {
++            const std::size_t capacity = UploadStage::bytes/sizeof(T);
++            std::size_t sent = 0, used = 0;
++            T* buffer = pinned;
++            const auto flush = [&]() {
++                if (!used) return;
++                if (sent) GPU_Backend::sync(queue);
++                GPU_Backend::upload(used,buffer,device+sent,queue);
++                sent += used;
++                used = 0;
++                buffer = buffer == pinned ? pinned + capacity : pinned;
++            };
++            for (const Mat* t : tensors)
++            {
++                for (std::size_t start = 0; start < t->data->size(); )
++                {
++                    const std::size_t n = std::min(capacity-used,t->data->size()-start);
++                    std::memcpy(buffer+used,t->ptr()+start,n*sizeof(T));
++                    start += n;
++                    used += n;
++                    if (used == capacity) flush();
++                }
++            }
++            flush();
++            GPU_Backend::sync(queue);
++            return;
++        }
 +        const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
 +        std::vector<T> buffer;
 +        buffer.reserve(capacity);
@@ -202,9 +278,10 @@
 +// left centres need the other orientation. Never split an individual sum.
 +template<class T, class Blocks, class First, class Cross, class Last>
 +void with_orientations(GPU_Backend::Queue queue, const Blocks& c, const Blocks& ct,
-+                       std::initializer_list<const Blocks*> shared,
++                       const Blocks& support, std::initializer_list<const Blocks*> shared,
 +                       First first, Cross cross, Last last)
 +{
++    UploadStage stage;
 +#ifdef RI_TEST_EXX_STREAM
 +    constexpr std::size_t resident_limit = 0;
 +    constexpr std::size_t row_limit = 1;
@@ -220,29 +297,35 @@
 +        if (data.bytes() + c_bytes <= resident_limit)
 +        {
 +            data.append(ct);
-+            data.upload();
++            data.upload(stage);
 +            first(data);
-+            cross(data, ct);
++            Blocks rows;
++            for (const auto& row : ct)
++                if (!Global_Func::find(support,row.first).empty()) rows.emplace(row);
++            if (!rows.empty()) cross(data,rows);
 +            last(data);
 +            return;
 +        }
-+        data.upload();
++        data.upload(stage);
 +        first(data);
 +        auto it = ct.begin();
 +        while (it != ct.end())
 +        {
-+            const auto begin = it;
++            // Only the left side is partitioned. The last diagonal
++            // still consumes the complete transposed right operand.
++            Blocks rows;
 +            std::size_t bytes = 0;
-+            do
++            for (; it != ct.end() && bytes < row_limit; ++it)
 +            {
++                if (Global_Func::find(support,it->first).empty()) continue;
++                rows.emplace(*it);
 +                for (const auto& item : it->second)
 +                    bytes += item.second.shape.get_shape_all() * sizeof(T);
-+                ++it;
-+            } while (it != ct.end() && bytes < row_limit);
-+            const Blocks rows(begin, it);
++            }
++            if (rows.empty()) break;
 +            TensorBuffer<T> part(queue, &data);
 +            part.append(rows);
-+            part.upload();
++            part.upload(stage);
 +            cross(part, rows);
 +        }
 +    }
@@ -255,7 +338,7 @@
 +    TensorBuffer<T> data(queue);
 +    data.append(ct);
 +    for (const auto* blocks : shared) data.append(*blocks);
-+    data.upload();
++    data.upload(stage);
 +    last(data);
 +}
 +
@@ -1187,7 +1270,7 @@
 +    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
 +    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    using Buffer = TensorBuffer<Real>;
-+    with_orientations<Real>(queue, c, ct, {&v, &d},
++    with_orientations<Real>(queue, c, ct, v, {&v, &d},
 +        [&](const Buffer& data) {
 +            Engine first{period, queue, data, c, c, v, d, h, Real(1)};
 +#ifdef __CUDA
@@ -1487,7 +1570,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,293 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1673,7 +1756,7 @@
 +        using Buffer = TensorBuffer<U>;
 +        // Here the diagonal needs Ct rather than C. Finish it after
 +        // streaming the left Ct rows for the two mixed contractions.
-+        with_orientations<U>(queue, C, Ct, {&X, &Y},
++        with_orientations<U>(queue, C, Ct, support, {&X, &Y},
 +            [](const Buffer&) {},
 +            [&](const Buffer& data, const Blocks& rows) {
 +                const Engine xb{exx.period, queue, data, rows, C, support, X, unused, U(1)};
@@ -1726,13 +1809,19 @@
 +            collect(dc[n]->real_blocks, c_support);
 +            collect(dv[n]->real_blocks, v_support);
 +        }
-+        // Both orientations visit every supported C centre. The V derivative
-+        // walks C rows, including rows split between device uploads.
++        // Mixed terms visit only dV-supported left rows. The diagonal
++        // traverses all nonempty Ct rows, including those without dV.
 +        const std::size_t c_passes = force ? 8 : 4;
-+        const std::size_t v_passes = 1 + (force ? 2 : 0) + (stress ? 1 : 0);
++        std::size_t v_steps = 0;
++        for (const auto& row : C)
++        {
++            if (row.second.empty()) continue;
++            v_steps += force + stress;
++            if (v_support.count(row.first)) v_steps += 1 + force;
++        }
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
 +        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
-+        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
++        ExxProgress progress(label, c_passes * c_support.size() + v_steps,
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
 +        coefficients(true, dc, c_support, progress);

@@ -265,7 +265,7 @@
  #ifndef RI_GPU_SPARSE_EXX_H
  #define RI_GPU_SPARSE_EXX_H
  
-@@ -9,6 +10,7 @@
+@@ -11,6 +12,7 @@
  #include "../../global/Blas_Interface-Tensor.h"
  #include <unordered_map>
  #include "../../global/MPI_Wrapper.h"
@@ -273,15 +273,31 @@
  #include "Dim.h"
  #include "GPU_Data_Mul.h"
  #include "GPU_Data_Output.h"
-@@ -54,6 +56,7 @@
-     void upload()
+@@ -102,6 +104,7 @@
+     void upload(UploadStage& stage)
      {
          if (!count) return;
 +        HseProbe::Scope uploadProbe("upload");
          GPU_Backend::allocate(&device, count, queue);
-         const std::size_t capacity = std::min(count, (32ul << 20) / sizeof(T));
-         std::vector<T> buffer;
-@@ -61,8 +64,14 @@
+         T* pinned = static_cast<T*>(stage.acquire(bytes()));
+         if (pinned)
+@@ -111,6 +114,7 @@
+             T* buffer = pinned;
+             const auto flush = [&]() {
+                 if (!used) return;
++                HseProbe::Scope wait("h2d.pinned");
+                 if (sent) GPU_Backend::sync(queue);
+                 GPU_Backend::upload(used,buffer,device+sent,queue);
+                 sent += used;
+@@ -129,6 +133,7 @@
+                 }
+             }
+             flush();
++            HseProbe::Scope wait("h2d.pinned");
+             GPU_Backend::sync(queue);
+             return;
+         }
+@@ -138,8 +143,14 @@
          std::size_t sent = 0;
          const auto flush = [&]() {
              if (buffer.empty()) return;
@@ -296,7 +312,7 @@
              sent += buffer.size();
              buffer.clear();
          };
-@@ -135,7 +144,9 @@
+@@ -219,7 +230,9 @@
      // Free pooled pages at the orientation boundary, after the old input
      // and its row buffers have gone out of scope.
      GPU_Backend::sync(queue);
@@ -306,7 +322,7 @@
  #endif
      TensorBuffer<T> data(queue);
      data.append(ct);
-@@ -273,8 +284,14 @@
+@@ -357,8 +370,14 @@
              for (std::size_t i = 0; i < sizes.size(); ++i)
              {
                  buffer.resize(sizes[i]*orbitals*cells);
@@ -321,7 +337,7 @@
                  for (std::size_t j = 0; j < sizes.size(); ++j)
                      for (std::size_t cell = 0; cell < cells; ++cell)
                      {
-@@ -418,6 +435,7 @@
+@@ -508,6 +527,7 @@
          workspace.queue_ = queue;
          GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
          void* stream = ddla::ddlaGetStream(queue);
@@ -329,7 +345,7 @@
          const int parts = sizeof(T)/sizeof(double);
          for (std::size_t s = 0; s+1 < panels.size(); ++s)
          {
-@@ -451,7 +469,10 @@
+@@ -541,7 +561,10 @@
                  ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
              }
          }
@@ -340,7 +356,7 @@
          return true;
      }
  #endif
-@@ -729,9 +750,13 @@
+@@ -867,9 +890,13 @@
      void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
      {
          dim.upload(queue);
@@ -354,7 +370,7 @@
      }
  
      // The first GEMMs write disjoint workspace blocks, so group equal shapes
-@@ -784,6 +809,7 @@
+@@ -922,6 +949,7 @@
          last.upload(queue);
          reduce.upload(queue);
          out.upload(queue);
@@ -362,7 +378,7 @@
          std::size_t offset = 0;
          for (const auto& group : groups)
          {
-@@ -806,7 +832,10 @@
+@@ -944,7 +972,10 @@
                  offset += count;
              }
          }
@@ -373,7 +389,7 @@
      }
  
      void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
-@@ -1000,8 +1029,19 @@
+@@ -1138,8 +1169,19 @@
          &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
      Blocks c, v, d, h;
      auto& cp = wrapper(Block::a);
@@ -393,15 +409,15 @@
      // Every contraction starts with a V row. Removing other ranks' rows
      // partitions all four terms without splitting any inner product.
      if (cp.split_centres)
-@@ -1018,6 +1058,7 @@
+@@ -1156,6 +1198,7 @@
      auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
      if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
      using Buffer = TensorBuffer<Real>;
 +    realProbe.next("stage");
-     with_orientations<Real>(queue, c, ct, {&v, &d},
+     with_orientations<Real>(queue, c, ct, v, {&v, &d},
          [&](const Buffer& data) {
              Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-@@ -1027,19 +1068,47 @@
+@@ -1165,19 +1208,47 @@
              typename Engine::PanelSum sum(queue,period,c);
              first.sum = &sum;
  #endif
@@ -767,9 +783,9 @@
              Projection projection{g};
              for (std::size_t n = 0; n < derivatives.size(); ++n)
              {
-@@ -244,9 +248,21 @@
+@@ -250,9 +254,21 @@
          if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
-         ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
+         ExxProgress progress(label, c_passes * c_support.size() + v_steps,
                               MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 -        coefficients(false, dc, c_support, progress);
 -        coefficients(true, dc, c_support, progress);
@@ -792,7 +808,7 @@
          progress.finish();
      }
  };
-@@ -274,6 +290,12 @@
+@@ -280,6 +296,12 @@
              if (unpack_real(X,x) && unpack_real(Y,y) &&
                  geometry_blocks(cp,c) && geometry_blocks(vp,v))
              {
