@@ -279,13 +279,56 @@ Blocks screen(const LRI& lri, const Blocks& blocks, const std::vector<RI::Label:
     return RI::RI_Tools::filter(blocks, filters, threshold);
 }
 
+#ifdef RI_COMPACT_STRESS
+// Only a one-to-one image map allows storing a scalar per folded key.
+// Screen the weighted block, but retain a reference to the original tensor.
+template<class LRI, class Blocks>
+void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int dir,
+                        const std::vector<RI::Label::ab>& labels, double threshold,
+                        const std::string& key)
+{
+    using namespace RI::Array_Operator;
+    Blocks kept;
+    decltype(lri.data_pool.at(key).stress_weights) weights;
+    for (const auto& row : dm)
+    {
+        for (const auto& block : row.second)
+        {
+            const auto& image = block.first;
+            const auto delta = LRI_CV_Tools::displacement(ucell, row.first, image);
+            using Scalar = typename std::decay<decltype(*block.second.ptr())>::type;
+            const Scalar weight(delta[dir]);
+            if (weight == Scalar(0) && threshold >= 0)
+            {
+                continue;
+            }
+            const auto weighted = block.second * weight;
+            for (const auto label : labels)
+            {
+                if (lri.filter_funcs.at(label)(weighted, threshold))
+                {
+                    const auto folded = std::make_pair(image.first, image.second % lri.period);
+                    kept[row.first][folded] = block.second;
+                    weights[row.first][folded] = weight;
+                    break;
+                }
+            }
+        }
+    }
+    lri.set_tensors_map2(kept, labels, {{"flag_period", false}, {"flag_filter", false}}, key);
+    lri.data_pool.at(key).stress_weights = std::move(weights);
+}
+#endif
+
 // Keep the raw derivative until all its stress components have been built.
 // A small force derivative may still pass the independent stress threshold.
 template<class Exx, class Blocks>
 void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gradients,
                      const std::vector<RI::Label::ab>& labels, const std::string& name,
-                     double grad_cut, double stress_cut, bool stress, bool prefilter)
+                     double grad_cut, double stress_cut, bool stress, bool unique)
 {
+    const bool multi = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
+    const bool prefilter = unique && multi;
     for (int axis = 0; axis < 3; ++axis)
     {
         Blocks& dm = gradients[axis];
@@ -307,8 +350,15 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
         {
             for (int dir = 0; dir < 3; ++dir)
             {
-                const Blocks weighted = LRI_CV_Tools::cal_dMR(ucell, dm, dir);
-                save(weighted, stress_cut, name + "Rs_" + suffix + std::to_string(dir) + "_");
+                const std::string key = name + "Rs_" + suffix + std::to_string(dir) + "_";
+#ifdef RI_COMPACT_STRESS
+                if (unique && !multi && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+                {
+                    set_compact_stress(exx.lri, ucell, dm, dir, labels, stress_cut, key);
+                    continue;
+                }
+#endif
+                save(LRI_CV_Tools::cal_dMR(ucell, dm, dir), stress_cut, key);
             }
         }
         dm.clear();
@@ -424,11 +474,11 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         LRI_CV_Tools::write_Vs_abf(Vs, PARAM.globalv.global_out_dir + "Vs");
     }
     const bool multi = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm) > 1;
-    const bool screen_v = multi && exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
+    const bool unique_v = exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
     const std::vector<RI::Label::ab> v_labels{RI::Label::ab::a0b0};
     if (!use_retained_images)
     {
-        if (screen_v)
+        if (multi && unique_v)
         {
             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
         }
@@ -441,7 +491,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         dVs.clear();
         exx_ions::set_derivatives(this->exx_lri, ucell, ordered, v_labels, "dV",
                                   this->info.V_grad_threshold, this->info.V_grad_R_threshold,
-                                  calculate_stress, screen_v);
+                                  calculate_stress, unique_v);
         this->exx_lri.flag_finish.dVs = true;
         this->exx_lri.flag_finish.dVRs = calculate_stress;
     }
@@ -463,13 +513,11 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                         { {"cal_dC",cal_dCV},
                         {"writable_Cws",true}, {"writable_dCws",true}, {"writable_Vws",false}, {"writable_dVws",false}});
             std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> &Cs_temp = std::get<0>(Cs_dCs);
-            this->exx_objs[settings_list.first].cv.Cws = LRI_CV_Tools::get_CVws(ucell,Cs_temp);
             Cs = Cs.empty() ? Cs_temp : LRI_CV_Tools::add(Cs, Cs_temp);
 
             if (cal_dCV)
             {
                 std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>> &dCs_temp = std::get<1>(Cs_dCs);
-                this->exx_objs[settings_list.first].cv.dCws = LRI_CV_Tools::get_dCVws(ucell,dCs_temp);
                 dCs = dCs.empty() ? dCs_temp : LRI_CV_Tools::add(dCs, dCs_temp);
             }
         }
@@ -505,9 +553,9 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         object.second.cv.clear_cache();
     }
-    const bool screen_c = multi && exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
+    const bool unique_c = exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
     const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
-    if (screen_c)
+    if (multi && unique_c)
     {
         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
     }
@@ -519,7 +567,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         dCs.clear();
         exx_ions::set_derivatives(this->exx_lri, ucell, ordered, c_labels, "dC",
                                   this->info.C_grad_threshold, this->info.C_grad_R_threshold,
-                                  calculate_stress, screen_c);
+                                  calculate_stress, unique_c);
         this->exx_lri.flag_finish.dCs = true;
         this->exx_lri.flag_finish.dCRs = calculate_stress;
     }

@@ -54,17 +54,17 @@
  
 --- a/include/RI/ri/LRI-cal_loop3_GPU.hpp
 +++ b/include/RI/ri/LRI-cal_loop3_GPU.hpp
-@@ -22,6 +22,10 @@
+@@ -21,6 +21,10 @@
+ #include "gpu/GPU_Data_Tmp.h"
  #include "gpu/GPU_Data_Output.h"
  #include "gpu/Dim.h"
- 
++
 +#ifdef __DDLA_RI
 +#include "gpu/Sparse_Exx.h"
 +#endif
-+
+ 
  #include <omp.h>
  
- #ifdef __MKL_RI
 @@ -55,6 +59,21 @@
  	GPU_Backend::Context gpu_context(this->mpi_comm);
  	GPU_Backend::Queue &queue = gpu_context.queue();
@@ -1010,10 +1010,12 @@
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
  		this->lri.data_ab_name[label] = "Ds_"+save_names_suffix[2];
-@@ -401,6 +414,16 @@
+@@ -401,8 +414,27 @@
  	assert(this->flag_finish.Ds);
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
+-
+-	this->stress = Tensor<Tdata>({Npos, Npos});
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
 +    if (!this->flag_save_result.dHRs && this->lri.cal_mode == LRI_Cal_Mode::GPU &&
 +        MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
@@ -1024,13 +1026,25 @@
 +        return;
 +    }
 +#endif
++
++	// A caller may switch backends or request the full stress Hamiltonian.
++    for (std::size_t a = 0; a < Npos; ++a)
++        for (std::size_t b = 0; b < Npos; ++b)
++        {
++            const auto axis = std::to_string(a) + "_" + std::to_string(b) + "_";
++            this->lri.data_pool.at("dCRs_" + axis + save_names_suffix[3]).materialize_stress();
++            this->lri.data_pool.at("dVRs_" + axis + save_names_suffix[4]).materialize_stress();
++        }
++
++    this->stress = Tensor<Tdata>({Npos, Npos});
  
- 	this->stress = Tensor<Tdata>({Npos, Npos});
- 
+ 	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
+ 	for(std::size_t ipos0=0; ipos0<Npos; ++ipos0)
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,226 @@
 +#pragma once
++#define RI_COMPACT_STRESS
 +
 +#include "../ri/gpu/Sparse_Exx.h"
 +
@@ -1046,6 +1060,7 @@
 +    using Key = typename Engine::Key;
 +    using Blocks = typename Engine::Blocks;
 +    using Mat = Tensor<U>;
++    using Pack = Data_Pack<TA,std::array<Cell,N>,T>;
 +    using Original = typename SparseExx<TA,std::array<Cell,N>,T>::Blocks;
 +    using Tag = Label::ab_ab;
 +    using Block = Label::ab;
@@ -1092,7 +1107,7 @@
 +    // Differentiate C on the left, then swap both ends to differentiate C
 +    // on the right. X is filtered, Y is the conjugated post-processing D.
 +    // Diagonal: X_ij Y_kl or Y_ij X_kl. Cross: X_il Y_kj or Y_il X_kj.
-+    void coefficients(bool reverse, const std::vector<const Original*>& derivatives,
++    void coefficients(bool reverse, const std::vector<const Pack*>& derivatives,
 +                      const Blocks& support) const
 +    {
 +        const Blocks V = orient(V0, reverse, false);
@@ -1115,9 +1130,11 @@
 +            {
 +                const bool is_strain = n >= N;
 +                if (is_strain ? !strain : !force) continue;
-+                const Tensor<T>& dc = Global_Func::find(*derivatives[n], i, k);
++                const Tensor<T>& dc = Global_Func::find(derivatives[n]->Ds_ab, i, k);
 +                if (dc.empty()) continue;
-+                const T value = Blas_Interface::dotu(coeff, dc);
++                const auto& weights = derivatives[n]->stress_weights;
++                const T value = weights.empty() ? Blas_Interface::dotu(coeff, dc)
++                    : Blas_Interface::dotu(coeff, dc * weights.at(i).at(k));
 +                if (is_strain) exx.stress((n-N)/N, (n-N)%N) += value;
 +                else if (on_center) exx.force[n][i] += value;
 +                else exx.force[n][k.first] -= value;
@@ -1136,7 +1153,7 @@
 +
 +    // Derivatives of the screened Coulomb interaction have support
 +    // independent of V itself. Accumulate with the original centre signs.
-+    void coulomb(const std::vector<const Original*>& derivatives, const Blocks& support) const
++    void coulomb(const std::vector<const Pack*>& derivatives, const Blocks& support) const
 +    {
 +        const auto Ct = LRI_Cal_Aux::cal_Ds_transpose(C);
 +        const auto& X = X0;
@@ -1161,9 +1178,11 @@
 +            {
 +                const bool is_strain = n >= N;
 +                if (is_strain ? !strain : !(left || right)) continue;
-+                const Tensor<T>& dv = Global_Func::find(*derivatives[n], i, j);
++                const Tensor<T>& dv = Global_Func::find(derivatives[n]->Ds_ab, i, j);
 +                if (dv.empty()) continue;
-+                const T value = Blas_Interface::dotu(coeff, dv);
++                const auto& weights = derivatives[n]->stress_weights;
++                const T value = weights.empty() ? Blas_Interface::dotu(coeff, dv)
++                    : Blas_Interface::dotu(coeff, dv * weights.at(i).at(j));
 +                if (is_strain) exx.stress((n-N)/N,(n-N)%N) += value;
 +                else
 +                {
@@ -1195,7 +1214,7 @@
 +        }
 +        // Only the union of keys is needed for traversal. No derivative
 +        // tensor is duplicated or converted to the GEMM working type.
-+        std::vector<const Original*> dc(N,nullptr), dv(N,nullptr);
++        std::vector<const Pack*> dc(N,nullptr), dv(N,nullptr);
 +        Blocks c_support, v_support;
 +        const auto collect = [&](const Original& d, Blocks& keys) {
 +            for (const auto& row : d)
@@ -1208,10 +1227,10 @@
 +            const bool strain = n >= N;
 +            const std::string axis = strain ? std::to_string((n-N)/N)+"_"+std::to_string((n-N)%N)+"_"
 +                                            : std::to_string(n)+"_";
-+            dc[n] = &exx.lri.data_pool.at((strain ? "dCRs_" : "dCs_")+axis+names[3]).Ds_ab;
-+            dv[n] = &exx.lri.data_pool.at((strain ? "dVRs_" : "dVs_")+axis+names[4]).Ds_ab;
-+            collect(*dc[n], c_support);
-+            collect(*dv[n], v_support);
++            dc[n] = &exx.lri.data_pool.at((strain ? "dCRs_" : "dCs_")+axis+names[3]);
++            dv[n] = &exx.lri.data_pool.at((strain ? "dVRs_" : "dVs_")+axis+names[4]);
++            collect(dc[n]->Ds_ab, c_support);
++            collect(dv[n]->Ds_ab, v_support);
 +        }
 +        coefficients(false, dc, c_support);
 +        coefficients(true, dc, c_support);
@@ -1250,3 +1269,35 @@
 +};
 +}
 +}
+--- a/include/RI/ri/Data_Pack.h
++++ b/include/RI/ri/Data_Pack.h
+@@ -24,6 +24,19 @@
+ 
+ 	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
+ 	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
++
++    // Optional image weights for single-rank stress. Each retained block
++    // shares the unweighted derivative with force and other components.
++    std::map<TA, std::map<TAC, Tdata>> stress_weights;
++
++    void materialize_stress()
++    {
++        if (stress_weights.empty()) return;
++        for (auto& row : Ds_ab)
++            for (auto& item : row.second)
++                item.second = item.second * stress_weights.at(row.first).at(item.first);
++        stress_weights.clear();
++    }
+ };
+ 
+ 
+--- a/include/RI/ri/LRI-set.hpp
++++ b/include/RI/ri/LRI-set.hpp
+@@ -68,6 +68,7 @@
+ 	for(const Label::ab &label : label_list)
+ 		this->data_ab_name[label] = save_name;
+ 
++	this->data_pool[save_name].stress_weights.clear();
+ 	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
+ 
+ 	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);

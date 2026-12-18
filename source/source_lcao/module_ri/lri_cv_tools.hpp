@@ -517,6 +517,16 @@ std::array<RI::Tensor<Tout>, N>
 // }
 
 
+template <typename TA, typename TC>
+std::array<double, 3> LRI_CV_Tools::displacement(const UnitCell& ucell, TA i, const std::pair<TA, TC>& image)
+{
+    const TA j = image.first;
+    const auto& tau_i = ucell.atoms[ucell.iat2it[i]].tau[ucell.iat2ia[i]];
+    const auto& tau_j = ucell.atoms[ucell.iat2it[j]].tau[ucell.iat2ia[j]];
+    const auto r = -tau_i + tau_j + RI_Util::array3_to_Vector3(image.second) * ucell.latvec;
+    return {r.x, r.y, r.z};
+}
+
 // Weight each original image before periodic folding. Only one stress
 // component is materialized at a time, including for skew unit cells.
 template <typename TA, typename TC, typename Tdata>
@@ -531,15 +541,11 @@ std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>> LRI_CV_Tools::cal_d
     for (const auto& row : dm)
     {
         const TA i = row.first;
-        const auto& tau_i = ucell.atoms[ucell.iat2it[i]].tau[ucell.iat2ia[i]];
         for (const auto& block : row.second)
         {
-            const TA j = block.first.first;
-            const auto& tau_j = ucell.atoms[ucell.iat2it[j]].tau[ucell.iat2ia[j]];
-            const auto r = -tau_i + tau_j + RI_Util::array3_to_Vector3(block.first.second) * ucell.latvec;
-            const std::array<Tdata, 3> delta = {r.x, r.y, r.z};
+            const auto delta = displacement(ucell, i, block.first);
             const Tensor& value = block.second;
-            if (delta[dir] == Tdata(0))
+            if (delta[dir] == 0.0)
             {
                 Tensor& zero = zeros[value.shape.get_shape_all()];
                 if (zero.empty())
@@ -550,7 +556,7 @@ std::map<TA, std::map<std::pair<TA, TC>, RI::Tensor<Tdata>>> LRI_CV_Tools::cal_d
             }
             else
             {
-                result[i][block.first] = value * delta[dir];
+                result[i][block.first] = value * Tdata(delta[dir]);
             }
         }
     }

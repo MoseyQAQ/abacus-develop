@@ -102,20 +102,41 @@ void check(bool real_geometry, bool real_density)
     const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
     const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, false);
     const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
-    if (cpu.size() != gpu.size() || cpu.size() != joint.size())
+    // 用二的幂精确拆开应力矩阵，检查单卡收缩和切回 CPU 的路径。
+    for (auto& entry : exx.lri.data_pool)
     {
-        throw std::runtime_error("EXX block count mismatch");
-    }
-    double error = 0;
-    for (size_t n = 0; n < cpu.size(); ++n)
-    {
-        const double diff = std::abs(cpu[n] - gpu[n]);
-        const double joint_diff = std::abs(cpu[n] - joint[n]);
-        if (!std::isfinite(diff) || !std::isfinite(joint_diff))
+        if (entry.first.find("dCRs_") != 0 && entry.first.find("dVRs_") != 0)
         {
-            throw std::runtime_error("Nonfinite EXX value");
+            continue;
         }
-        error = std::max(error, std::max(diff, joint_diff));
+        for (auto& row : entry.second.Ds_ab)
+        {
+            for (auto& block : row.second)
+            {
+                const Scalar scale = row.first == block.first.first ? 0.5 : -2.0;
+                block.second = block.second * (Scalar(1) / scale);
+                entry.second.stress_weights[row.first][block.first] = scale;
+            }
+        }
+    }
+    const auto compact = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    double error = 0;
+    for (const auto* result : {&gpu, &joint, &compact, &restored})
+    {
+        if (cpu.size() != result->size())
+        {
+            throw std::runtime_error("EXX block count mismatch");
+        }
+        for (size_t n = 0; n < cpu.size(); ++n)
+        {
+            const double diff = std::abs(cpu[n] - (*result)[n]);
+            if (!std::isfinite(diff))
+            {
+                throw std::runtime_error("Nonfinite EXX value");
+            }
+            error = std::max(error, diff);
+        }
     }
     std::cout << "real_geometry=" << real_geometry << " real_density=" << real_density
               << " entries=" << cpu.size() << " max_error=" << error << std::endl;
