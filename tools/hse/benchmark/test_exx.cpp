@@ -433,7 +433,56 @@ void check_crossed(const Map& input, int rank)
     }
 }
 
-void check(bool real_geometry, bool real_density)
+// 偶周期的半周期像等于自身。即使块全零也不能省略配对键。
+void check_pair_gate()
+{
+    using Blocks = RI::GPU_Data::SparseExx<int,Exchange::TC,double>::Blocks;
+    const Exchange::TC period{2,1,1};
+    const Exchange::TAC self{0,{-1,0,0}}, other{1,{-1,0,0}};
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    Blocks c, v, d;
+    c[0][self] = RI::Tensor<double>({1,2,2});
+    v[0][self] = RI::Tensor<double>({2,2});
+    v[0][other] = RI::Tensor<double>({2,3});
+    v[1][self] = RI::Tensor<double>({3,2});
+    d[0][self] = RI::Tensor<double>({2,2});
+    const auto expect = [&](bool ok) {
+        if (RI::GPU_Data::symmetric_exx<double>(c,{&v,&d},period,true,MPI_COMM_WORLD) != ok)
+            throw std::runtime_error("Incorrect collective EXX symmetry decision");
+    };
+    expect(true);
+    if (!rank) v[1].erase(self);
+    expect(false);
+    if (!rank) v[1][self] = RI::Tensor<double>({2,3});
+    expect(false);
+    if (!rank) v[1][self] = RI::Tensor<double>({3,2});
+    if (!rank) v[0][other](1,2) = 5e-13;
+    expect(true);
+    if (!rank) v[0][other](1,2) = 2e-12;
+    expect(false);
+    v[0][other](1,2) = 0;
+    if (!rank) d[0][self](1,0) = std::numeric_limits<double>::infinity();
+    expect(false);
+    d[0][self](1,0) = 0;
+    if (!rank) c[0][self].ptr()[3] = std::numeric_limits<double>::quiet_NaN();
+    expect(false);
+    Blocks cross, h;
+    cross[0][self] = RI::Tensor<double>({2,2});
+    cross[0][self](0,1) = 5;
+    cross[0][self](1,1) = -3;
+    cross[0][other] = RI::Tensor<double>({2,3});
+    cross[0][other](1,2) = 4;
+    h[0][self] = RI::Tensor<double>({2,2});
+    h[0][self](1,0) = 2;
+    RI::GPU_Data::add_cross_pair<double>(h,cross,period);
+    if (h.at(0).at(self)(0,1) != 5 || h.at(0).at(self)(1,0) != 7 ||
+        h.at(0).at(self)(1,1) != -6 || h.at(0).at(other)(1,2) != 4 || h.at(1).at(self)(2,1) != 4)
+        throw std::runtime_error("Incorrect periodic cross pair");
+}
+
+enum class PairCase { random, symmetric, one_sided };
+
+void check(bool real_geometry, bool real_density, PairCase pair = PairCase::random)
 {
     Exchange exx;
     const std::map<int, Exchange::Tatom_pos> atoms{{0,{0,0,0}}, {1,{0.2,0.4,0.3}}};
@@ -470,8 +519,28 @@ void check(bool real_geometry, bool real_density)
     };
     const Map original = generate('C', 0);
     exx.set_Cs(original,0);
-    const Map v = generate('V',1);
-    const Map d = generate('D',2);
+    Map v = generate('V',1);
+    Map d = generate('D',2);
+    const Exchange::TAC perturbed{1,{0,0,0}};
+    if (pair != PairCase::random)
+    {
+        const auto fill = [](Map& blocks, const std::array<size_t,2>& dims, bool density) {
+            for (int a = 0; a < 2; ++a)
+                for (int b = 0; b < 2; ++b)
+                    for (int r = -1; r <= 1; ++r)
+                    {
+                        Tensor t({dims[a],dims[b]});
+                        const double scale = density && a != b && !r ? 0.001 : 0.25;
+                        for (int i = 0; i < int(dims[a]); ++i)
+                            for (int j = 0; j < int(dims[b]); ++j)
+                                t(i,j) = scale * std::cos(0.7*(7*(a-b)+i-j+2*r));
+                        blocks[a][{b,{r,0,0}}] = std::move(t);
+                    }
+        };
+        fill(v,aux,false);
+        fill(d,basis,true);
+        if (pair == PairCase::one_sided) v[0][perturbed].ptr()[0] += 0.05;
+    }
     exx.set_Vs(v,0);
     exx.set_Ds(d,0.01);
     std::array<Map,3> dc, dv;
@@ -493,7 +562,16 @@ void check(bool real_geometry, bool real_density)
     const auto evaluate = [&](RI::LRI_Cal_Mode mode, bool joint)
     {
         exx.lri.cal_mode = mode;
+        // 仅在 H 收缩时让进程 1 持有未扰动的副本。被扰动行由进程 0 负责。
+        const bool gpu_mode = mode == RI::LRI_Cal_Mode::GPU;
+        auto& real_v = exx.lri.data_pool.at("Vs_").real_blocks;
+        const bool clean_copy = gpu_mode && rank == 1 && pair == PairCase::one_sided;
+        const double saved = clean_copy ? real_v.at(0).at(perturbed).ptr()[0] : 0;
+        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved - 0.05;
         exx.cal_Hs();
+        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved;
+        if (gpu_mode && RI::GPU_Data::used_cross_pair() != (pair == PairCase::symmetric))
+            throw std::runtime_error("Unexpected EXX crossed path");
         if (joint)
         {
             const std::array<std::string, 5> names{};
@@ -552,7 +630,7 @@ void check(bool real_geometry, bool real_density)
             reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
             throw std::runtime_error("Incorrect V communication");
         require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
-        if (real_geometry && real_density) check_crossed(original,rank);
+        if (real_geometry && real_density && pair == PairCase::random) check_crossed(original,rank);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);
         for (auto& entry : exx.lri.data_pool)
@@ -634,7 +712,7 @@ void check(bool real_geometry, bool real_density)
         }
     }
     std::cout << "rank=" << rank << " real_geometry=" << real_geometry << " real_density=" << real_density
-              << " entries=" << cpu.size() << " max_error=" << error << std::endl;
+              << " pair_case=" << int(pair) << " entries=" << cpu.size() << " max_error=" << error << std::endl;
     if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
 }
 
@@ -803,6 +881,9 @@ int main(int argc, char **argv)
         check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
     }
     check_orientations();
+    check_pair_gate();
+    check(true, true, PairCase::symmetric);
+    check(true, true, PairCase::one_sided);
     check(true, true);
     check(true, false);
     check(false, false);

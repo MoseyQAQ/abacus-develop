@@ -265,7 +265,7 @@
  #ifndef RI_GPU_SPARSE_EXX_H
  #define RI_GPU_SPARSE_EXX_H
  
-@@ -11,6 +12,7 @@
+@@ -13,6 +14,7 @@
  #include "../../global/Blas_Interface-Tensor.h"
  #include <unordered_map>
  #include "../../global/MPI_Wrapper.h"
@@ -273,7 +273,7 @@
  #include "Dim.h"
  #include "GPU_Data_Mul.h"
  #include "GPU_Data_Output.h"
-@@ -102,6 +104,7 @@
+@@ -104,6 +106,7 @@
      void upload(UploadStage& stage)
      {
          if (!count) return;
@@ -281,7 +281,7 @@
          GPU_Backend::allocate(&device, count, queue);
          T* pinned = static_cast<T*>(stage.acquire(bytes()));
          if (pinned)
-@@ -111,6 +114,7 @@
+@@ -113,6 +116,7 @@
              T* buffer = pinned;
              const auto flush = [&]() {
                  if (!used) return;
@@ -289,7 +289,7 @@
                  if (sent) GPU_Backend::sync(queue);
                  GPU_Backend::upload(used,buffer,device+sent,queue);
                  sent += used;
-@@ -129,6 +133,7 @@
+@@ -131,6 +135,7 @@
                  }
              }
              flush();
@@ -297,7 +297,7 @@
              GPU_Backend::sync(queue);
              return;
          }
-@@ -138,8 +143,14 @@
+@@ -140,8 +145,14 @@
          std::size_t sent = 0;
          const auto flush = [&]() {
              if (buffer.empty()) return;
@@ -312,7 +312,7 @@
              sent += buffer.size();
              buffer.clear();
          };
-@@ -219,7 +230,9 @@
+@@ -221,7 +232,9 @@
      // Free pooled pages at the orientation boundary, after the old input
      // and its row buffers have gone out of scope.
      GPU_Backend::sync(queue);
@@ -322,7 +322,7 @@
  #endif
      TensorBuffer<T> data(queue);
      data.append(ct);
-@@ -357,8 +370,14 @@
+@@ -359,8 +372,14 @@
              for (std::size_t i = 0; i < sizes.size(); ++i)
              {
                  buffer.resize(sizes[i]*orbitals*cells);
@@ -337,7 +337,7 @@
                  for (std::size_t j = 0; j < sizes.size(); ++j)
                      for (std::size_t cell = 0; cell < cells; ++cell)
                      {
-@@ -508,6 +527,7 @@
+@@ -510,6 +529,7 @@
          workspace.queue_ = queue;
          GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
          void* stream = ddla::ddlaGetStream(queue);
@@ -345,7 +345,7 @@
          const int parts = sizeof(T)/sizeof(double);
          for (std::size_t s = 0; s+1 < panels.size(); ++s)
          {
-@@ -541,7 +561,10 @@
+@@ -543,7 +563,10 @@
                  ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
              }
          }
@@ -356,7 +356,7 @@
          return true;
      }
  #endif
-@@ -867,9 +890,13 @@
+@@ -869,9 +892,13 @@
      void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
      {
          dim.upload(queue);
@@ -370,7 +370,7 @@
      }
  
      // The first GEMMs write disjoint workspace blocks, so group equal shapes
-@@ -922,6 +949,7 @@
+@@ -924,6 +951,7 @@
          last.upload(queue);
          reduce.upload(queue);
          out.upload(queue);
@@ -378,7 +378,7 @@
          std::size_t offset = 0;
          for (const auto& group : groups)
          {
-@@ -944,7 +972,10 @@
+@@ -946,7 +974,10 @@
                  offset += count;
              }
          }
@@ -389,13 +389,22 @@
      }
  
      void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
-@@ -1138,8 +1169,19 @@
-         &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
+@@ -1243,16 +1274,27 @@
+                         &D == &wrapper(Block::a2b1).Ds_ab && &D == &wrapper(Block::a2b2).Ds_ab;
      Blocks c, v, d, h;
      auto& cp = wrapper(Block::a);
 +    HseProbe::Scope realProbe("real");
-     if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
-         return false;
+ #ifdef RI_TEST_EXX_STREAM
+     used_cross_pair() = false;
+ #endif
+     const bool real = shared && unpack_real(D,d) && geometry_blocks(cp,c) &&
+                       geometry_blocks(wrapper(Block::a0b0),v);
+     if (!agree_exx(real,cp.split_centres,comm)) return false;
+-    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
++    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm) && !HseProbe::symmetry();
+ #ifdef RI_TEST_EXX_STREAM
+     used_cross_pair() = paired;
+ #endif
 +    const int step = HseProbe::state().step;
 +    const bool inspect = HseProbe::symmetry() && cp.split_centres;
 +    const bool compare_cross = inspect && step <= 3;
@@ -409,7 +418,7 @@
      // Every contraction starts with a V row. Removing other ranks' rows
      // partitions all four terms without splitting any inner product.
      if (cp.split_centres)
-@@ -1156,6 +1198,7 @@
+@@ -1269,6 +1311,7 @@
      auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
      if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
      using Buffer = TensorBuffer<Real>;
@@ -417,7 +426,7 @@
      with_orientations<Real>(queue, c, ct, v, {&v, &d},
          [&](const Buffer& data) {
              Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-@@ -1165,19 +1208,47 @@
+@@ -1278,21 +1321,49 @@
              typename Engine::PanelSum sum(queue,period,c);
              first.sum = &sum;
  #endif
@@ -429,13 +438,15 @@
  #endif
          },
          [&](const Buffer& data, const Blocks& rows) {
-             Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
+             Blocks cross;
+             Engine mixed{period, queue, data, rows, c, v, d, paired ? cross : h, Real(1)};
 +            HseProbe::Scope crossedProbe("cross1");
 +            if (compare_cross) HseProbe::capture<Blocks>() = &cross1;
-             mixed.crossed(true);
+             if (!paired) mixed.crossed(true);
 +            if (compare_cross) HseProbe::capture<Blocks>() = &cross2;
 +            crossedProbe.next("cross2");
              mixed.crossed(false);
+             if (paired) add_cross_pair<Real>(h,cross,period);
 +            HseProbe::capture<Blocks>() = nullptr;
          },
          [&](const Buffer& data) {

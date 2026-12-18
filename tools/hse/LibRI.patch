@@ -111,12 +111,14 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1348 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
 +#include <algorithm>
++#include <cmath>
 +#include <cstring>
++#include <type_traits>
 +#include <typeinfo>
 +#ifdef __CUDA
 +#include <cuda_runtime_api.h>
@@ -1228,6 +1230,109 @@
 +    return true;
 +}
 +
++inline bool agree_exx(bool local, bool split, MPI_Comm comm)
++{
++    int ok = local;
++    if (split) MPI_Wrapper::mpi_allreduce(ok, MPI_MIN, comm);
++    return ok != 0;
++}
++
++// The input maps must still contain both ends here. Check every stored
++// element before partitioning V, including self-inverse periodic images.
++template<class Blocks, class TC>
++bool check_real_blocks(const Blocks& blocks, const TC& period, bool coefficients)
++{
++    using namespace Array_Operator;
++    using Row = typename Blocks::value_type;
++    std::vector<const Row*> rows;
++    for (const auto& row : blocks) rows.push_back(&row);
++    int valid = 1;
++#pragma omp parallel for schedule(dynamic) reduction(&:valid)
++    for (std::size_t r = 0; r < rows.size(); ++r)
++    {
++        const auto& row = *rows[r];
++        for (const auto& item : row.second)
++        {
++            const auto& a = item.second;
++            if (!a.data || !a.data->size() || a.shape.size() != (coefficients ? 3 : 2) ||
++                a.shape.get_shape_all() != a.data->size())
++            {
++                valid = 0;
++                continue;
++            }
++            if (coefficients)
++            {
++                for (std::size_t n = 0; n < a.data->size(); ++n)
++                    valid &= std::isfinite(a.ptr()[n]);
++                continue;
++            }
++            const auto& key = item.first;
++            const auto& b = Global_Func::find(blocks,key.first,
++                std::make_pair(row.first,(-key.second) % period));
++            if (!b.data || b.shape.size() != 2 || b.shape[0] != a.shape[1] ||
++                b.shape[1] != a.shape[0] || b.data->size() != a.data->size())
++            {
++                valid = 0;
++                continue;
++            }
++            for (std::size_t i = 0; i < a.shape[0]; ++i)
++                for (std::size_t j = 0; j < a.shape[1]; ++j)
++                {
++                    const double x = a.ptr()[i*a.shape[1]+j];
++                    const double y = b.ptr()[j*a.shape[0]+i];
++                    const double scale = std::max({1.,std::abs(x),std::abs(y)});
++                    valid &= std::isfinite(x) && std::isfinite(y) && std::abs(x-y) <= 1e-12*scale;
++                }
++        }
++    }
++    return valid != 0;
++}
++
++template<class Real, class Blocks, class TC>
++bool symmetric_exx(const Blocks& c, std::initializer_list<const Blocks*> matrices,
++                   const TC& period, bool split, MPI_Comm comm)
++{
++    if (!split && MPI_Wrapper::mpi_get_size(comm) != 1) return false;
++    bool valid = std::is_same<Real,double>::value && check_real_blocks(c,period,true);
++    for (const auto* m : matrices)
++        valid = valid && check_real_blocks(*m,period,false);
++    return agree_exx(valid,split,comm);
++}
++
++// Only the sum over centres obeys the adjoint relation. Linearity lets
++// each rank add its contribution and its transpose before the energy dot.
++template<class Real, class Blocks, class TC>
++void add_cross_pair(Blocks& h, const Blocks& cross, const TC& period)
++{
++    using namespace Array_Operator;
++    for (const auto& row : cross)
++        for (const auto& item : row.second)
++        {
++            const auto& key = item.first;
++            const auto& g = item.second;
++            auto& a = h[row.first][key];
++            auto& b = h[key.first][{row.first,(-key.second) % period}];
++            const std::size_t m = g.shape[0], n = g.shape[1];
++            if (a.empty()) a = Tensor<Real>({m,n});
++            if (b.empty()) b = Tensor<Real>({n,m});
++            for (std::size_t i = 0; i < m; ++i)
++                for (std::size_t j = 0; j < n; ++j)
++                {
++                    const Real value = g.ptr()[i*n+j];
++                    a.ptr()[i*n+j] += value;
++                    b.ptr()[j*m+i] += value;
++                }
++        }
++}
++
++#ifdef RI_TEST_EXX_STREAM
++inline bool& used_cross_pair()
++{
++    static bool enabled = false;
++    return enabled;
++}
++#endif
++
 +// Use the real double-precision kernels only for exactly real inputs.
 +// Even a single nonzero imaginary component selects the full complex path.
 +template<class TA, class TC, class T>
@@ -1248,12 +1353,20 @@
 +    using Block = Label::ab;
 +    const auto& C = wrapper(Block::a).Ds_ab;
 +    const auto& D = wrapper(Block::a1b1).Ds_ab;
-+    if (&C != &wrapper(Block::b).Ds_ab || &D != &wrapper(Block::a1b2).Ds_ab ||
-+        &D != &wrapper(Block::a2b1).Ds_ab || &D != &wrapper(Block::a2b2).Ds_ab) return false;
++    const bool shared = &C == &wrapper(Block::b).Ds_ab && &D == &wrapper(Block::a1b2).Ds_ab &&
++                        &D == &wrapper(Block::a2b1).Ds_ab && &D == &wrapper(Block::a2b2).Ds_ab;
 +    Blocks c, v, d, h;
 +    auto& cp = wrapper(Block::a);
-+    if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
-+        return false;
++#ifdef RI_TEST_EXX_STREAM
++    used_cross_pair() = false;
++#endif
++    const bool real = shared && unpack_real(D,d) && geometry_blocks(cp,c) &&
++                      geometry_blocks(wrapper(Block::a0b0),v);
++    if (!agree_exx(real,cp.split_centres,comm)) return false;
++    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
++#ifdef RI_TEST_EXX_STREAM
++    used_cross_pair() = paired;
++#endif
 +    // Every contraction starts with a V row. Removing other ranks' rows
 +    // partitions all four terms without splitting any inner product.
 +    if (cp.split_centres)
@@ -1285,9 +1398,11 @@
 +#endif
 +        },
 +        [&](const Buffer& data, const Blocks& rows) {
-+            Engine mixed{period, queue, data, rows, c, v, d, h, Real(1)};
-+            mixed.crossed(true);
++            Blocks cross;
++            Engine mixed{period, queue, data, rows, c, v, d, paired ? cross : h, Real(1)};
++            if (!paired) mixed.crossed(true);
 +            mixed.crossed(false);
++            if (paired) add_cross_pair<Real>(h,cross,period);
 +        },
 +        [&](const Buffer& data) {
 +            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
