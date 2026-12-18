@@ -1906,18 +1906,22 @@
  	else if(this->cal_mode == LRI_Cal_Mode::CPU_fine_grained_lock)
 --- a/include/RI/comm/Real_Block_Reduce.h
 +++ b/include/RI/comm/Real_Block_Reduce.h
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,245 @@
 +#ifndef RI_REAL_BLOCK_REDUCE_H
 +#define RI_REAL_BLOCK_REDUCE_H
++#define RI_REAL_BLOCK_REDUCTION
 +
 +#include "../global/MPI_Wrapper.h"
 +#include "../global/Tensor.h"
++#include "example/Communicate_Map_Period.h"
 +#include <algorithm>
 +#include <array>
 +#include <cmath>
 +#include <complex>
 +#include <map>
++#include <set>
 +#include <stdexcept>
++#include <tuple>
 +#include <vector>
 +
 +namespace RI
@@ -2131,6 +2135,19 @@
 +        else ++it;
 +    sum(comm,shapes,blocks,std::min(capacity,total));
 +    return true;
++}
++
++// Selection affects only unpacking. All ranks contribute every local key,
++// including keys absent on the receiver and keys that sum to zero.
++template<class Blocks>
++bool distribute(MPI_Comm comm, const Blocks& local, Blocks& output, std::size_t atoms,
++                const Cell& period, const std::tuple<std::set<int>,std::set<int>>& required)
++{
++    Communicate_Map_Period::Judge_Map2_First<int> judge;
++    judge.s0 = std::get<0>(required);
++    judge.s1 = std::get<1>(required);
++    const auto keep = [&](int a, const Key& key) { return judge.judge(std::make_tuple(a,key)); };
++    return reduce(comm,local,output,atoms,period,keep);
 +}
 +}
 +}

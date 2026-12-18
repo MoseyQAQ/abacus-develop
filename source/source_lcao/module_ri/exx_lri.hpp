@@ -1215,8 +1215,19 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 
         if (!p_symrot)
         {
-            this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                this->mpi_comm, std::move(this->exx_lri.Hs), std::get<0>(judge[is]), std::get<1>(judge[is]));
+            bool distributed = false;
+#ifdef RI_REAL_BLOCK_REDUCTION
+            if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
+            {
+                distributed = RI::RealBlock::distribute(this->mpi_comm, this->exx_lri.Hs, this->Hexxs[is],
+                                                        ucell.nat, this->exx_lri.period, judge[is]);
+            }
+#endif
+            if (!distributed)
+            {
+                this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                    this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
+            }
         }
         else
         {

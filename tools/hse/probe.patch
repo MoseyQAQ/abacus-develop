@@ -32,14 +32,19 @@
          this->exx_lri.cal_Hs({ "","",suffix });
  
          if (this->info.unfold_hybrid_images)
-@@ -1215,8 +1221,12 @@
+@@ -1215,6 +1221,8 @@
  
          if (!p_symrot)
          {
 +            HseProbe::keys("Hinput",this->exx_lri.Hs);
 +            phase.next("H.delivery");
-             this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                 this->mpi_comm, std::move(this->exx_lri.Hs), std::get<0>(judge[is]), std::get<1>(judge[is]));
+             bool distributed = false;
+ #ifdef RI_REAL_BLOCK_REDUCTION
+             if (this->exx_lri.lri.data_pool.at("Ds_" + suffix).split_centres)
+@@ -1228,6 +1236,8 @@
+                 this->Hexxs[is] = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                     this->mpi_comm, this->exx_lri.Hs, std::get<0>(judge[is]), std::get<1>(judge[is]));
+             }
 +            HseProbe::keys("Houtput",this->Hexxs[is]);
 +            phase.next("H.post");
          }

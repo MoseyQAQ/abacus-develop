@@ -102,6 +102,39 @@ void check_density(Exchange& exx, int rank, const Map& density, bool real_densit
     require_same_blocks(density,exx.post_2D.saves.at("Ds_"));
 }
 
+void check_hamiltonian(int rank)
+{
+    // 同键贡献恰好抵消、仅对端有值、要求的键缺失，以及输出布局改变。
+    Map local;
+    Map output;
+    const Exchange::TAC common{1,{0,0,0}};
+    local[0][common] = Tensor({2,3});
+    local[0][common].ptr()[0] = rank == 0 ? -0.5 : 0.5;
+    Tensor& unique = local[rank][{0,{rank,0,0}}];
+    unique = Tensor({std::size_t(rank+2),2});
+    unique.ptr()[1] = rank + 1;
+    const std::set<int> all{0,1};
+    const Exchange::TC period{3,1,1};
+    const auto verify = [&](const std::set<int>& rows, const std::set<int>& cols, bool fast) {
+        const Map reference = RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,local,rows,cols);
+        const bool used = RI::RealBlock::distribute(MPI_COMM_WORLD,local,output,2,period,std::make_tuple(rows,cols));
+        if (used != fast) throw std::runtime_error("Unexpected H distribution path");
+        if (used) require_same_blocks(reference,output);
+    };
+    verify(all,all,true);
+    if (output.at(0).at(common).ptr()[0] != Scalar(0)) throw std::runtime_error("Nonzero cancelled H");
+    verify({1-rank},all,true);
+    verify(all,{rank},true);
+    local.erase(rank);
+    verify(all,all,true);
+    if (rank == 0)
+    {
+        local[0][common] = Tensor({2,3});
+        local[0][common].ptr()[1] = Scalar(0,1);
+    }
+    verify(all,all,false);
+}
+
 void check(bool real_geometry, bool real_density)
 {
     Exchange exx;
@@ -180,6 +213,11 @@ void check(bool real_geometry, bool real_density)
         if (distributed)
         {
             gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm, exx.Hs, all, all);
+            Map reduced;
+            if (RI::RealBlock::distribute(exx.mpi_comm,exx.Hs,reduced,2,exx.period,std::make_tuple(all,all)))
+                require_same_blocks(gathered,reduced);
+            else if (real_geometry && real_density)
+                throw std::runtime_error("Real H did not use block reduction");
         }
         for (const auto& row : (distributed ? gathered : exx.Hs))
             for (const auto& pair : row.second)
@@ -452,6 +490,10 @@ int main(int argc, char **argv)
         check_tiles(2);
         check_transform(17, 131, 11);
         check_transform(262149, 3, 1);
+    }
+    else
+    {
+        check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
     }
     check(true, true);
     check(true, false);
