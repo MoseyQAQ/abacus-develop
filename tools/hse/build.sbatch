@@ -52,11 +52,8 @@ case "$variant" in
         patch --fuzz=0 -p1 -d LibRI < "$root/LibRI.patch"
         tar -C "$repo" -cf - CMakeLists.txt cmake source | tar -xf - -C abacus
         ;;
-    develop|tiled)
+    develop)
         git -C "$repo" archive "$baseline" CMakeLists.txt cmake source | tar -xf - -C abacus
-        if [[ "$variant" == tiled ]]; then
-            patch --fuzz=0 -p1 -d LibRI < "$root/tiled.patch"
-        fi
         ;;
     *) echo "Unknown build variant $variant" >&2; exit 2 ;;
 esac

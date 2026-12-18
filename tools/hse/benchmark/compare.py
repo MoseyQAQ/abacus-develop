@@ -61,18 +61,21 @@ def verify_inputs(old, new):
 def compare(variant, reference):
     print("材料 对照 SCF 时间(s) 倍速 显存(MiB) RSS(GiB) |ΔE|(eV) max|ΔF|(eV/Å) max|Δσ|(kbar)")
     for material, nat in ATOMS.items():
-        base = "tiled" if material == "SrTiO3" else reference
-        old = ROOT / base / material
+        old = ROOT / reference / material
         new = ROOT / variant / material
-        verify_inputs(old, new)
-        if base == "tiled":
-            verify_inputs(ROOT / "beta15-pulay" / material, old)
-        t0, g0, r0, atoms0, steps0, data0 = read(old, nat)
         t, g, r, atoms, steps, data = read(new, nat)
+        if not old.is_dir() and (ROOT / reference).is_dir():
+            print(material, reference, f"缺少对照，当前版本 {t:.2f} s，{g} MiB，未比较")
+            continue
+        verify_inputs(old, new)
+        if b"DDLA_STATUS_INTERNAL_ERROR: out of memory" in (old / "abacus.log").read_bytes():
+            print(material, reference, f"对照显存不足，当前版本 {t:.2f} s，{g} MiB，未比较")
+            continue
+        t0, g0, r0, atoms0, steps0, data0 = read(old, nat)
         if atoms0 != atoms or steps != steps0:
             raise ValueError(f"{material} 原子顺序或迭代次数改变 {steps0} -> {steps}")
         errors = [max(abs(x-y) for x, y in zip(a, b)) for a, b in zip(data0, data)]
-        print(material, base, "+".join(map(str, steps)), f"{t0:.2f}→{t:.2f} {t0/t:.2f}×",
+        print(material, reference, "+".join(map(str, steps)), f"{t0:.2f}→{t:.2f} {t0/t:.2f}×",
               f"{g0}→{g} {r0:.2f}→{r:.2f}", *(f"{e:.3g}" for e in errors))
 
 
