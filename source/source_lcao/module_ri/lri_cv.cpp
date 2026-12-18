@@ -17,6 +17,21 @@
 #include <omp.h>
 #include <limits>
 
+namespace
+{
+// 同一原子对在不同进程上可能先遇到相反方向。统一按元素类型、位移字典序求值，
+// 避免交换两中心后改变局部逆矩阵的舍入误差。原位自配对保持原方向。
+bool reverse_pair(int left, int right, const Abfs::Vector3_Order<double>& displacement)
+{
+    if (left != right)
+    {
+        return left > right;
+    }
+    const Abfs::Vector3_Order<double> opposite = -displacement;
+    return opposite < displacement;
+}
+}
+
 template<typename Tdata>
 LRI_CV<Tdata>::LRI_CV()
 {
@@ -316,10 +331,18 @@ To11 LRI_CV<Tdata>::DPcal_o11(
         }
         else
         {
-            const To11 o11 = func_cal_o11(
-                it0, it1, ModuleBase::Vector3<double>{0,0,0}, R,
+            const bool reverse = reverse_pair(it0, it1, R);
+            const int left = reverse ? it1 : it0;
+            const int right = reverse ? it0 : it1;
+            To11 o11 = func_cal_o11(
+                left, right, ModuleBase::Vector3<double>{0,0,0}, reverse ? Rm : R,
                 this->index_abfs, this->index_abfs,
                 Matrix_Orbs11::Matrix_Order::AB);
+            if (reverse)
+            {
+                // V 取转置，dV 对反向位移求导还要取负。缓存仍按请求方向索引。
+                o11 = LRI_CV_Tools::transform_Rm(o11);
+            }
             if(flag_writable_o11ws)
             {
                 pthread_rwlock_wrlock(&rwlock_o11);
@@ -379,19 +402,18 @@ LRI_CV<Tdata>::DPcal_dV(
 template<typename Tdata>
 std::pair<RI::Tensor<Tdata>, std::array<RI::Tensor<Tdata>,3>>
 LRI_CV<Tdata>::DPcal_C_dC(
-    const int it0,
-    const int it1,
-    const Abfs::Vector3_Order<double> &R,
+    const int requested_left,
+    const int requested_right,
+    const Abfs::Vector3_Order<double> &displacement,
     const std::map<std::string,bool> &flags)					// "cal_dC", "writable_Cws", "writable_dCws" + "writable_Vws", "writable_dVws"
 {
     using namespace LRI_CV_Tools;
 
-    const Abfs::Vector3_Order<double> Rm = -R;
     pthread_rwlock_rdlock(&this->rwlock_Cw);
-    const RI::Tensor<Tdata> C_read = RI::Global_Func::find(this->Cws, it0, it1, R);
+    const RI::Tensor<Tdata> C_read = RI::Global_Func::find(this->Cws, requested_left, requested_right, displacement);
     pthread_rwlock_unlock(&this->rwlock_Cw);
     pthread_rwlock_rdlock(&this->rwlock_dCw);
-    const std::array<RI::Tensor<Tdata>,3> dC_read = RI::Global_Func::find(this->dCws, it0, it1, R);
+    const std::array<RI::Tensor<Tdata>,3> dC_read = RI::Global_Func::find(this->dCws, requested_left, requested_right, displacement);
     pthread_rwlock_unlock(&this->rwlock_dCw);
     const bool flag_finish_dC = (!flags.at("cal_dC")) || LRI_CV_Tools::exist(dC_read);
 
@@ -401,6 +423,15 @@ LRI_CV<Tdata>::DPcal_C_dC(
     }
     else
     {
+        const bool reverse = reverse_pair(requested_left, requested_right, displacement);
+        const int it0 = reverse ? requested_right : requested_left;
+        const int it1 = reverse ? requested_left : requested_right;
+        Abfs::Vector3_Order<double> R = displacement;
+        if (reverse)
+        {
+            R = -displacement;
+        }
+        const Abfs::Vector3_Order<double> Rm = -R;
         if( (ModuleBase::Vector3<double>(0,0,0)==R) && (it0==it1) )
         {
             const RI::Tensor<Tdata>
@@ -484,17 +515,24 @@ LRI_CV<Tdata>::DPcal_C_dC(
             }
 
             const std::vector<RI::Tensor<Tdata>> C = LRI_CV_Tools::mul2(L,A);
+            // 第二中心的系数只交换两个轨道指标，辅助基指标不变。
+            RI::Tensor<Tdata> other_C;
+            if (reverse || flags.at("writable_Cws"))
+            {
+                other_C = LRI_CV_Tools::transpose12(C[1]);
+            }
+            const auto& requested_C = reverse ? other_C : C[0];
             if(flags.at("writable_Cws"))
             {
                 pthread_rwlock_wrlock(&this->rwlock_Cw);
                 this->Cws[it0][it1][R] = C[0];
-                this->Cws[it1][it0][Rm] = LRI_CV_Tools::transpose12(C[1]);
+                this->Cws[it1][it0][Rm] = other_C;
                 pthread_rwlock_unlock(&this->rwlock_Cw);
             }
 
             if(flag_finish_dC)
             {
-                return std::make_pair(C[0], dC_read);
+                return std::make_pair(requested_C, dC_read);
             }
             else
             {
@@ -539,14 +577,20 @@ LRI_CV<Tdata>::DPcal_C_dC(
                 }
                 const std::vector<std::array<RI::Tensor<Tdata>,3>>
                     dC = LRI_CV_Tools::change_order(std::move(dC_tmp));
+                std::array<RI::Tensor<Tdata>, 3> other_dC;
+                if (reverse || flags.at("writable_dCws"))
+                {
+                    // d/d(-R) = -d/dR。转置和取负在写锁外只做一次。
+                    other_dC = LRI_CV_Tools::transpose12(dC[1], /*negate=*/true);
+                }
                 if(flags.at("writable_dCws"))
                 {
                     pthread_rwlock_wrlock(&this->rwlock_dCw);
                     this->dCws[it0][it1][R] = dC[0];
-                    this->dCws[it1][it0][Rm] = LRI_CV_Tools::negative(LRI_CV_Tools::transpose12(dC[1]));
+                    this->dCws[it1][it0][Rm] = other_dC;
                     pthread_rwlock_unlock(&this->rwlock_dCw);
                 }
-                return std::make_pair(C[0], dC[0]);
+                return std::make_pair(requested_C, reverse ? other_dC : dC[0]);
             } // end else (!flag_finish_dC)
         } // end else ( (ModuleBase::Vector3<double>(0,0,0)!=R) || (it0!=it1) )
     } // end else (!(C_read && flag_finish_dC))

@@ -3,6 +3,7 @@
 // 小矩阵也强制逐行上传，覆盖显存分批路径。
 #define RI_TEST_EXX_STREAM
 #include "source_lcao/module_ri/exx_tiles.h"
+#include "source_lcao/module_ri/lri_cv_tools.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
 #include <algorithm>
@@ -1044,6 +1045,34 @@ void check_tiles(int components)
     std::cout << "tile components=" << components << " passed" << std::endl;
 }
 
+// 非方阵和非零虚部可区分指标交换、共轭和位移导数的负号。
+void check_reverse_integrals()
+{
+    Tensor c({2,3,4});
+    Tensor v({3,4});
+    for (size_t i = 0; i < c.data->size(); ++i) c.ptr()[i] = Scalar(i+1, i+2);
+    for (size_t i = 0; i < v.data->size(); ++i) v.ptr()[i] = Scalar(i+3, i+4);
+    const auto cr = LRI_CV_Tools::transpose12(c);
+    const auto vr = LRI_CV_Tools::transform_Rm(v);
+    const std::array<Tensor,3> dc{c, -c, c};
+    const std::array<Tensor,3> dv{v, v, -v};
+    const auto dcr = LRI_CV_Tools::transpose12(dc, true);
+    const auto dvr = LRI_CV_Tools::transform_Rm(dv);
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 4; ++j)
+        {
+            if (vr(j,i) != v(i,j)) throw std::runtime_error("V transpose");
+            for (size_t a = 0; a < 3; ++a)
+                if (dvr[a](j,i) != -dv[a](i,j)) throw std::runtime_error("dV sign");
+            for (size_t k = 0; k < 2; ++k)
+            {
+                if (cr(k,j,i) != c(k,i,j)) throw std::runtime_error("C transpose");
+                for (size_t a = 0; a < 3; ++a)
+                    if (dcr[a](k,j,i) != -dc[a](k,i,j)) throw std::runtime_error("dC sign");
+            }
+        }
+}
+
 int main(int argc, char **argv)
 {
     int supplied = 0;
@@ -1052,6 +1081,7 @@ int main(int argc, char **argv)
     if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
     if (ranks == 1)
     {
+        check_reverse_integrals();
         check_diagonal_columns();
         check_screening();
         check_local_exchange();
