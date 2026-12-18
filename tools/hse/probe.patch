@@ -424,7 +424,7 @@
          },
          [&](const Buffer& data) {
 +            HseProbe::Scope lastProbe("diag2");
-             Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
+             Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
          });
 +    if (compare_cross)
 +    {

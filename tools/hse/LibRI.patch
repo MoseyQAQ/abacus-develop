@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1095 @@
+@@ -0,0 +1,1115 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -126,6 +126,7 @@
 +#include "Dim.h"
 +#include "GPU_Data_Mul.h"
 +#include "GPU_Data_Output.h"
++#include "../Data_Pack.h"
 +
 +namespace RI {
 +namespace GPU_Data {
@@ -572,8 +573,23 @@
 +
 +    // The diagonal contractions have an independent three-index intermediate
 +    // for each (i,l). Split on i to bound its lifetime and device footprint.
++    using Reach = ReachableColumns<TA,TC>;
++
++    const Reach* prepare_columns(Reach& cache) const
++    {
++        const auto shift = [&](const Key& key, const TC& cell){ return shifted(key,cell); };
++        return cache.prepare(period,right,coulomb,shift) ? &cache : nullptr;
++    }
++
 +    void diagonal(bool first) const
 +    {
++        Reach temporary;
++        diagonal(first,temporary);
++    }
++
++    void diagonal(bool first, Reach& cache) const
++    {
++        const Reach* columns = first ? nullptr : prepare_columns(cache);
 +        for (const auto& row : left)
 +        {
 +            const TA& i = row.first;
@@ -581,7 +597,7 @@
 +            if (vrow.empty()) continue;
 +            Product m;
 +            if (first) build_il(i, vrow, m);
-+            else build_il_from_k(i, row.second, vrow, m);
++            else build_il_from_k(i, row.second, vrow, m, columns);
 +            if (!m.totalSize) continue;
 +            Result out;
 +            if (first) finish_kl(i, row.second, m, out);
@@ -693,13 +709,14 @@
 +        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, a.device, m.d_array_2, out.d_array);
 +    }
 +
-+    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m) const
++    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m, const Reach* columns) const
 +    {
 +        // Only l reached through some V(i,j) B(j,l) can consume M(i,l).
 +        std::set<Key> used;
-+        for (const auto& ij : vrow)
-+            for (const auto& jl : Global_Func::find(right, ij.first.first))
-+                used.insert(shifted(jl.first, ij.first.second));
++        if (!columns)
++            for (const auto& ij : vrow)
++                for (const auto& jl : Global_Func::find(right, ij.first.first))
++                    used.insert(shifted(jl.first, ij.first.second));
 +        Pointers<T> d, a;
 +        Dim_mnk dim;
 +        for (const auto& ik : arow)
@@ -708,7 +725,7 @@
 +            for (const auto& kl : Global_Func::find(density, ik.first.first))
 +            {
 +                const Key l = shifted(kl.first, ik.first.second);
-+                if (!used.count(l)) continue;
++                if (columns ? !columns->contains(i,l) : !used.count(l)) continue;
 +                const Mat& D = kl.second;
 +                d.host.push_back(data(D));
 +                a.host.push_back(data(A));
@@ -784,6 +801,9 @@
 +    template<class Progress, class Consume>
 +    void gradient_v(const SparseExx& other, bool cross, Progress& progress, Consume consume) const
 +    {
++        // dV has its own support, independent of the screened V.
++        Reach local;
++        const Reach* columns = cross ? nullptr : prepare_columns(local);
 +        for (auto it = left.begin(); it != left.end(); ++it, progress.advance())
 +        {
 +            const auto& row = *it;
@@ -803,7 +823,7 @@
 +            }
 +            else
 +            {
-+                build_il_from_k(i, row.second, vrow, m);
++                build_il_from_k(i, row.second, vrow, m, columns);
 +                if (!m.totalSize) continue;
 +                diagonal_v(i, vrow, m, other.density, out);
 +            }
@@ -1152,7 +1172,7 @@
 +            mixed.crossed(false);
 +        },
 +        [&](const Buffer& data) {
-+            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false);
++            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
 +        });
 +    for (const auto& row : h)
 +        for (const auto& item : row.second)
@@ -1732,7 +1752,102 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -24,6 +27,85 @@
+@@ -16,6 +19,94 @@
+ namespace RI
+ {
+ 
++// Only the layout of V and the right C determines which (i,l) columns
++// can be consumed. Keep the exact key lists, never density data or pointers.
++template<class TA, class TC>
++class ReachableColumns
++{
++    using Key = std::pair<TA,TC>;
++    TC period{};
++    std::size_t atoms = 0, columns = 0;
++    std::vector<unsigned> right_keys, interaction_keys;
++    std::vector<unsigned char> marks;
++    unsigned char generation = 0;
++
++    template<class Blocks>
++    bool layout(const Blocks& blocks, std::vector<unsigned>& keys) const
++    {
++        for (const auto& row : blocks)
++        {
++            if (std::size_t(row.first) >= atoms) return false;
++            for (const auto& item : row.second)
++            {
++                const std::size_t col = index(item.first);
++                if (col >= columns) return false;
++                keys.push_back(unsigned(row.first*columns + col));
++            }
++        }
++        return true;
++    }
++
++public:
++    // Return the sentinel for endpoints outside the compact numbering.
++    std::size_t index(const Key& key) const
++    {
++        std::size_t col = key.first;
++        if (col >= atoms) return columns;
++        for (std::size_t d = 0; d < period.size(); ++d)
++        {
++            const std::size_t cell = key.second[d] + period[d]/2;
++            if (cell >= std::size_t(period[d])) return columns;
++            col = col*period[d] + cell;
++        }
++        return col;
++    }
++
++    template<class Blocks, class Shift>
++    bool prepare(const TC& p, const Blocks& right, const Blocks& interaction, Shift shift)
++    {
++        constexpr std::size_t limit = 4ul << 20;
++        const std::size_t n = right.size();
++        if (!std::is_integral<TA>::value || !std::is_integral<typename TC::value_type>::value ||
++            !n || n > limit/n) return false;
++        std::size_t width = n;
++        for (const auto count : p)
++        {
++            if (count <= 0 || width > limit/n/count) return false;
++            width *= count;
++        }
++        if (period != p || atoms != n)
++        {
++            period = p;
++            atoms = n;
++            columns = width;
++            marks.assign(n*width,0);
++            generation = 0;
++        }
++        std::vector<unsigned> c, v;
++        if (!layout(right,c) || !layout(interaction,v)) return false;
++        if (generation && c == right_keys && v == interaction_keys) return true;
++        right_keys.swap(c);
++        interaction_keys.swap(v);
++        if (++generation == 0)
++        {
++            std::fill(marks.begin(),marks.end(),0);
++            ++generation;
++        }
++        for (const auto& row : interaction)
++            for (const auto& ij : row.second)
++                for (const auto& jl : right.at(ij.first.first))
++                    marks[row.first*columns + index(shift(jl.first,ij.first.second))] = generation;
++        return true;
++    }
++
++    bool contains(TA i, const Key& key) const
++    {
++        const std::size_t col = index(key);
++        return col < columns && marks[i*columns + col] == generation;
++    }
++};
++
+ template<typename TA, typename TC, typename Tdata>
+ struct Data_Pack
+ {
+@@ -24,6 +115,87 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -1752,6 +1867,7 @@
 +    std::map<TA, std::map<TAC, RealTensor>> real_blocks;
 +
 +    decltype(real_blocks) real_transpose;
++    ReachableColumns<TA,TC> diagonal_columns;
 +
 +    void compact_derivatives(DerivativeCache& shared)
 +    {
@@ -1796,6 +1912,7 @@
 +    void materialize_blocks()
 +    {
 +        real_transpose.clear();
++        diagonal_columns = {};
 +        for (const auto& row : real_blocks)
 +            for (const auto& item : row.second)
 +            {
@@ -1818,7 +1935,7 @@
  };
  
  
-@@ -40,6 +122,17 @@
+@@ -40,6 +212,17 @@
  		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
@@ -1838,7 +1955,7 @@
  };
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -68,6 +68,11 @@
+@@ -68,6 +68,12 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
@@ -1847,6 +1964,7 @@
 +    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
 +	this->data_pool[save_name].real_transpose.clear();
++    this->data_pool[save_name].diagonal_columns = {};
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
  	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);

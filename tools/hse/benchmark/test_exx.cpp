@@ -19,6 +19,110 @@ using Tensor = RI::Tensor<Scalar>;
 using Exchange = RI::Exx<int, int, 3, Scalar>;
 using Map = std::map<int, std::map<Exchange::TAC, Tensor>>;
 
+// 独立按轨道求和，检验第二个对角项以及 dV 的系数。R=-1 与 -1
+// 相加时必须折回 +1。稀疏例仅一个 k 行有 D，触发逐块回退。
+void check_diagonal_columns()
+{
+    using Engine = RI::GPU_Data::SparseExx<int,Exchange::TC,double>;
+    using Blocks = Engine::Blocks;
+    using Mat = Engine::Mat;
+    const Exchange::TC period{3,1,1};
+    RI::GPU_Backend::Context device(MPI_COMM_WORLD);
+    const auto queue = device.queue();
+    Engine::Reach cache;
+    const auto tensor = [](RI::Shape_Vector shape, int shift) {
+        Mat t(shape);
+        for (std::size_t n=0; n<t.data->size(); ++n) t.ptr()[n] = std::sin(shift+0.7*n);
+        return t;
+    };
+    const auto orbitals = [](int a) { return std::size_t(2 + a%2); };
+    const auto fold = [](int r) { return (r+4)%3-1; };
+    for (bool sparse : {false,true})
+    {
+        Blocks left, right, v, d, h, dv;
+        const int j = sparse ? 0 : 1;
+        const Engine::Key ij{j,{-1,0,0}};
+        for (int k=0; k<8; ++k)
+        {
+            left[0][{k,{-1,0,0}}] = tensor({2,3,orbitals(k)},k);
+            right[k]; // 也保留空行
+            if (sparse && k) continue;
+            for (int l=0; l<2; ++l)
+                for (int r=-1; r<=1; ++r)
+                    d[k][{l,{r,0,0}}] = tensor({orbitals(k),orbitals(l)},3*k+l+r);
+        }
+        v[0][ij] = tensor({3,2},4);
+        for (int l=0; l<2; ++l)
+            for (int r=-1; r<=0; ++r)
+                right[j][{l,{r,0,0}}] = tensor({orbitals(j),2,orbitals(l)},5+l+r);
+        RI::GPU_Data::TensorBuffer<double> data(queue);
+        for (const Blocks* blocks : {&left,&right,&v,&d}) data.append(*blocks);
+        data.upload();
+        const Engine engine{period,queue,data,left,right,v,d,h,1.0};
+        const auto* columns = engine.prepare_columns(cache);
+        if (!columns || !columns->contains(0,{1,{1,0,0}}) || columns->contains(0,{1,{0,0,0}}))
+            throw std::runtime_error("Unexpected reachable columns");
+        Engine::Product m;
+        engine.build_il_from_k(0,left.at(0),v.at(0),m,columns);
+        if (!m.totalSize || bool(m.d_array_1)!=sparse)
+            throw std::runtime_error("Wrong intermediate panel selection");
+        Engine::Result out, grad;
+        engine.finish_ij(0,v.at(0),m,out);
+        out.download(h,queue,1.0);
+        engine.diagonal_v(0,v.at(0),m,d,grad);
+        grad.download(dv,queue,1.0);
+        Mat ref_h({2,orbitals(j)}), ref_v({3,2});
+        for (const auto& ik : left.at(0))
+        {
+            const int k = ik.first.first;
+            if (!d.count(k)) continue;
+            for (const auto& jl : right.at(j))
+            {
+                const int l = jl.first.first;
+                const int r = fold(fold(ij.second[0]+jl.first.second[0])-ik.first.second[0]);
+                const Mat& density = d.at(k).at({l,{r,0,0}});
+                for (std::size_t a=0; a<2; ++a)
+                    for (std::size_t b=0; b<orbitals(j); ++b)
+                        for (std::size_t p=0; p<3; ++p)
+                            for (std::size_t q=0; q<2; ++q)
+                                for (std::size_t u=0; u<orbitals(k); ++u)
+                                    for (std::size_t w=0; w<orbitals(l); ++w)
+                                    {
+                                        const double x = ik.second(a,p,u)*jl.second(b,q,w)*density(u,w);
+                                        ref_h(a,b) += x*v.at(0).at(ij)(p,q);
+                                        ref_v(p,q) += x*d.at(0).at(ij)(a,b);
+                                    }
+            }
+        }
+        const auto compare = [&](const Mat& ref, const Blocks& result) {
+            const Mat& value = result.at(0).at(ij);
+            if (result.size()!=1 || result.at(0).size()!=1 || !RI::same_shape(ref,value))
+                throw std::runtime_error("Unexpected diagonal result layout");
+            for (std::size_t n=0; n<ref.data->size(); ++n)
+                if (!(std::abs(ref.ptr()[n]-value.ptr()[n]) < 1e-11))
+                    throw std::runtime_error("Incorrect diagonal contraction");
+        };
+        compare(ref_h,h);
+        compare(ref_v,dv);
+
+        // 仅构造尺寸描述，不为超限面板分配显存。
+        Engine::Product huge;
+        huge.insert_1st(0,ij,{(96ul<<20)/sizeof(double),2,3});
+        Engine::Result unused;
+        if (engine.panel_product(0,left.at(0),huge,unused,d,Engine::Target::intermediate))
+            throw std::runtime_error("Oversized panel accepted");
+        Blocks empty;
+        for (int turn=0; turn<260; ++turn)
+        {
+            const Blocks& interaction = turn%2 ? v : empty;
+            const Engine variant{period,queue,data,left,right,interaction,d,h,1.0};
+            if (!variant.prepare_columns(cache) || cache.contains(0,{1,{1,0,0}})!=bool(turn%2))
+                throw std::runtime_error("Stale support after interaction change");
+        }
+    }
+    std::cout << "diag2 and dV reference checks passed" << std::endl;
+}
+
 void check_screening()
 {
     Tensor block({2,2});
@@ -620,6 +724,7 @@ int main(int argc, char **argv)
     if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
     if (ranks == 1)
     {
+        check_diagonal_columns();
         check_screening();
         check_local_exchange();
         check_time_reversal();
