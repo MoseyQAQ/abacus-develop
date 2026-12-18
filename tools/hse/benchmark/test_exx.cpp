@@ -1,4 +1,4 @@
-// 在单卡上用 LibRI 的原始 CPU 实现验证非对称、含复数的周期张量。
+// 用 LibRI 的原始单进程 CPU 实现验证一张或两张卡上的非对称周期张量。
 // 导数和原矩阵有不同的稀疏分布，且部分 D 只参与最终的点积。
 // 小矩阵也强制逐行上传，覆盖显存分批路径。
 #define RI_TEST_EXX_STREAM
@@ -43,7 +43,9 @@ void check(bool real_geometry, bool real_density)
     Exchange exx;
     const std::map<int, Exchange::Tatom_pos> atoms{{0,{0,0,0}}, {1,{0.2,0.4,0.3}}};
     const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
-    exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    exx.set_parallel(MPI_COMM_SELF, atoms, lattice, {3,1,1});
     std::mt19937 rng(1234);
     std::uniform_real_distribution<double> sample(-0.3,0.3);
     const std::array<size_t,2> basis{2,3};
@@ -73,8 +75,10 @@ void check(bool real_geometry, bool real_density)
     };
     const Map original = generate('C', 0);
     exx.set_Cs(original,0);
-    exx.set_Vs(generate('V',1),0);
-    exx.set_Ds(generate('D',2),0.01);
+    const Map v = generate('V',1);
+    const Map d = generate('D',2);
+    exx.set_Vs(v,0);
+    exx.set_Ds(d,0.01);
     std::array<Map,3> dc, dv;
     std::array<std::array<Map,3>,3> dcr, dvr;
     for (int a = 0; a < 3; ++a)
@@ -106,26 +110,55 @@ void check(bool real_geometry, bool real_density)
             exx.cal_stress();
         }
         std::vector<Scalar> values{exx.energy};
-        for (const auto& row : exx.Hs)
+        const bool distributed = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
+        const std::set<int> all{0,1};
+        Map gathered;
+        if (distributed)
+        {
+            gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm, exx.Hs, all, all);
+        }
+        for (const auto& row : (distributed ? gathered : exx.Hs))
             for (const auto& pair : row.second)
                 values.insert(values.end(),pair.second.ptr(),pair.second.ptr()+pair.second.data->size());
+        const size_t start = values.size();
         for (int a = 0; a < 3; ++a)
         {
             for (int i = 0; i < 2; ++i)
             {
-                values.push_back(exx.force[a].at(i));
+                values.push_back(exx.force[a][i]);
             }
             for (int b = 0; b < 3; ++b)
             {
                 values.push_back(exx.stress(a, b));
             }
         }
+        if (distributed && joint)
+        {
+            RI::MPI_Wrapper::mpi_allreduce(values.data()+start, int(values.size()-start), MPI_SUM, exx.mpi_comm);
+        }
         return values;
     };
     const std::vector<Scalar> cpu = evaluate(RI::LRI_Cal_Mode::CPU, false);
+    if (ranks == 2)
+    {
+        // 两个进程各自持有一个中心的导数。原矩阵仍走 LibRI 的通信和筛选。
+        exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+        exx.set_Cs({{rank,original.at(rank)}},0);
+        exx.set_Vs({{rank,v.at(rank)}},0);
+        exx.lri.data_pool.at("Cs_").split_centres = true;
+        exx.set_Ds({{rank,d.at(rank)}},0.01);
+        for (auto& entry : exx.lri.data_pool)
+        {
+            if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)
+            {
+                entry.second.Ds_ab.erase(1-rank);
+                entry.second.local_derivative = true;
+            }
+        }
+    }
     exx.lri.data_pool.at("Cs_").compact_geometry();
     exx.lri.data_pool.at("Vs_").compact_geometry();
-    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, false);
+    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, ranks == 2);
     const auto& transposed = exx.lri.data_pool.at("Cs_").real_transpose;
     const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.ptr();
     const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
@@ -135,6 +168,9 @@ void check(bool real_geometry, bool real_density)
         {
             throw std::runtime_error("EXX transpose was not reused");
         }
+    }
+    if (ranks == 1 && real_geometry && real_density)
+    {
         const Map replacement = generate('C', 3);
         exx.set_Cs(replacement, 0);
         if (!transposed.empty() || !exx.lri.data_pool.at("Cs_").real_blocks.empty())
@@ -144,7 +180,7 @@ void check(bool real_geometry, bool real_density)
         exx.set_Cs(original, 0);
         exx.lri.data_pool.at("Cs_").compact_geometry();
     }
-    // 用二的幂精确拆开应力矩阵，检查单卡收缩和切回 CPU 的路径。
+    // 用二的幂精确拆开应力矩阵，检查 GPU 收缩和切回 CPU 的路径。
     for (auto& entry : exx.lri.data_pool)
     {
         if (entry.first.find("dCRs_") != 0 && entry.first.find("dVRs_") != 0)
@@ -189,7 +225,7 @@ void check(bool real_geometry, bool real_density)
             error = std::max(error, diff);
         }
     }
-    std::cout << "real_geometry=" << real_geometry << " real_density=" << real_density
+    std::cout << "rank=" << rank << " real_geometry=" << real_geometry << " real_density=" << real_density
               << " entries=" << cpu.size() << " max_error=" << error << std::endl;
     if (error > 1e-11) throw std::runtime_error("EXX CPU/GPU mismatch");
 }
@@ -341,13 +377,18 @@ int main(int argc, char **argv)
 {
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
-    check_screening();
-    check_local_exchange();
-    check_time_reversal();
-    check_tiles(1);
-    check_tiles(2);
-    check_transform(17, 131, 11);
-    check_transform(262149, 3, 1);
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
+    if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
+    if (ranks == 1)
+    {
+        check_screening();
+        check_local_exchange();
+        check_time_reversal();
+        check_tiles(1);
+        check_tiles(2);
+        check_transform(17, 131, 11);
+        check_transform(262149, 3, 1);
+    }
     check(true, true);
     check(true, false);
     check(false, false);
