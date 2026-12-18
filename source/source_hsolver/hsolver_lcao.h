@@ -3,6 +3,7 @@
 
 #include "source_estate/elecstate.h"
 #include "source_hsolver/hs_matrix.h"
+#include "source_hsolver/overlap_cache.h"
 #include "source_basis/module_ao/parallel_orbitals.h"
 
 #include "source_estate/module_charge/charge.h"
@@ -32,6 +33,8 @@ class HSolverLCAO
                 const double overlap_cutoff_in)
         : ParaV(ParaV_in), method(method_in), kpar_lcao(kpar_lcao_in), nlocal(nlocal_in), nbands(nbands_in),
           nelec(nelec_in), use_gpu(use_gpu_in), world_nproc(world_nproc_in), world_rank(world_rank_in), overlap_cutoff(overlap_cutoff_in){};
+
+    void set_overlap_cache(OverlapCache<TK>& cache) { overlap_cache_ = &cache; }
 
     /// @param hs supplies H(k) and S(k) of the Hamiltonian for each k point
     /// Ordinary solvers update DMK/DMR and construct density unless skip_charge is set.
@@ -64,8 +67,9 @@ class HSolverLCAO
     // The solving algorithm using cusolver is different from others, so a separate function is needed
     void parakSolve_cusolver(HSMatrix<TK>& hs,
                              psi::Psi<TK>& psi,
-                             elecstate::ElecState* pes);
+                             elecstate::ElecState* pes, int nspin);
 
+    OverlapCache<TK>* overlap_cache_ = nullptr;
     const Parallel_Orbitals* ParaV = nullptr;
 
     const std::string method;

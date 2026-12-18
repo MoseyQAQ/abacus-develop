@@ -559,50 +559,59 @@
      auto& dev_ctx = base_device::DeviceContext::instance();
      const int local_rank = dev_ctx.get_local_rank();
      const int device_count = dev_ctx.get_device_count();
-@@ -374,6 +381,7 @@
-     for(int ik_start = 0; ik_start < nks; ik_start += total_active_ranks)
-     {
-         int kpt_assigned = -1; // the k-point assigned to the current MPI process in this iteration
+@@ -392,4 +392,5 @@
+         // 奇数 k 点时也不跨自旋拼批，两自旋的同一 k 点始终归同一进程。
+         ik_end = std::min(ik_start + total_active_ranks, (ik_start / points + 1) * points);
 +        sweep.next("solver.setup");
+         int kpt_assigned = -1; // the k-point assigned to the current MPI process in this iteration
          // Compute and gather the hk and sk matrices distributed across different processes in parallel,
-         // preparing for subsequent transfer to the GPU for computation.
-         for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
-@@ -387,7 +395,9 @@
-                 sk_mat.resize(nrow * ncol);
+@@ -406,5 +407,7 @@
              }
              ModuleBase::MatrixBlock<T> hk_2D, sk_2D;
 +            sweep.next("solver.hs");
              hs.hs_at_k(ik, hk_2D, sk_2D);
-+            sweep.next("solver.gather");
++            sweep.next("solver.desc");
              int desc_tmp[DESCRIPTOR_ENTRY_COUNT];
              T* hk_local_ptr = hk_mat.data();
-             T* sk_local_ptr = sk_mat.data();
-@@ -402,6 +412,7 @@
+@@ -417,19 +420,24 @@
+             }
+ 
++            sweep.next("solver.gather");
+             Cpxgemr2d(nrow, ncol, hk_2D.p, 1, 1,
                        const_cast<int*>(mat_para_global.desc()),
                        hk_local_ptr, 1, 1, desc_tmp,
                        mat_para_global.ictxt());
-+            sweep.next("solver.gatherS");
-             Cpxgemr2d(nrow, ncol, sk_2D.p, 1, 1,
-                       const_cast<int*>(mat_para_global.desc()),
-                       sk_local_ptr, 1, 1, desc_tmp,
-@@ -409,6 +420,7 @@
-         }
++            sweep.next("solver.copyS");
+             const int index = ik % points;
+             if (mode == Cache::reuse || ik >= points)
+             {
++                sweep.next("solver.hitS");
+                 if (is_active) sk_mat = overlap_cache_->original(index);
+             }
+             else
+             {
++                sweep.next("solver.gatherS");
+                 Cpxgemr2d(nrow, ncol, sk_2D.p, 1, 1,
+                           const_cast<int*>(mat_para_global.desc()),
+                           sk_local_ptr, 1, 1, desc_tmp,
+                           mat_para_global.ictxt());
++                sweep.next("solver.copyS");
+                 if (cached && is_active) overlap_cache_->save(index, sk_mat);
+             }
+@@ -437,4 +445,5 @@
  
          // diagonalize the Hamiltonian matrix using cusolver
 +        sweep.next("solver.diag");
          psi::Psi<T> psi_local{};
          if(kpt_assigned != -1)
+@@ -455,5 +464,7 @@
          {
-@@ -427,7 +439,9 @@
-         for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
-         {
-             int root = active_ranks[ik % total_active_ranks];
+             int root = owner(ik);
 +            sweep.next("solver.broadcast");
              MPI_Bcast(&(pes->ekb(ik, 0)), nbands, MPI_DOUBLE, root, MPI_COMM_WORLD);
 +            sweep.next("solver.scatter");
              int desc_pool[DESCRIPTOR_ENTRY_COUNT];
              const int* const psi_local_descriptor = psi_para_local.desc();
-             std::copy(psi_local_descriptor,
 --- a/abacus/source/source_hsolver/diag_lcao.cpp
 +++ b/abacus/source/source_hsolver/diag_lcao.cpp
 @@ -1,3 +1,4 @@

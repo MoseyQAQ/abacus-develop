@@ -3,6 +3,7 @@
 // 小矩阵也强制逐行上传，覆盖显存分批路径。
 #define RI_TEST_EXX_STREAM
 #include "source_lcao/module_ri/exx_tiles.h"
+#include "source_hsolver/overlap_cache.h"
 #include "source_lcao/module_ri/lri_cv_tools.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
@@ -885,6 +886,46 @@ void check_local_exchange()
     }
 }
 
+void check_overlap_cache()
+{
+    using Cache = hsolver::OverlapCache<Scalar>;
+    Cache cache;
+    using Point = ModuleBase::Vector3<double>;
+    std::vector<Point> k{{0,0,0},{0.1,0,0},{0.2,0,0}};
+    k.insert(k.end(), {{0,0,0},{0.1,0,0},{0.2,0,0}});
+    std::vector<int> spins{0,0,0,1,1,1};
+    std::vector<int> ranks{0,1};
+    int desc[9] = {};
+    auto expect = [&](Cache::Mode mode) {
+        if (cache.prepare(k, spins, 6, 2, 2, desc, ranks) != mode)
+            throw std::runtime_error("Unexpected overlap cache decision");
+    };
+    expect(Cache::fill);
+    std::vector<Scalar> work(4, Scalar(1,2));
+    cache.save(0,work);
+    cache.save(2,work);
+    cache.finish();
+    work[0] = 0;
+    expect(Cache::reuse);
+    if (cache.original(0)[0] != Scalar(1,2)) throw std::runtime_error("S overwritten");
+    desc[4] = 2;
+    expect(Cache::fill);
+    cache.finish();
+    std::swap(ranks[0],ranks[1]);
+    expect(Cache::fill);
+    cache.finish();
+    k[1].x = k[4].x = 0.15;
+    expect(Cache::fill);
+    cache.finish();
+    cache.clear();
+    expect(Cache::fill);
+    k[4].x = 0.16;
+    expect(Cache::disabled);
+    k[4].x = 0.15;
+    spins[4] = 0;
+    expect(Cache::disabled);
+}
+
 void check_spin_mesh()
 {
     using Vector = ModuleBase::Vector3<double>;
@@ -1087,6 +1128,7 @@ int main(int argc, char **argv)
         check_local_exchange();
         check_time_reversal();
         check_spin_mesh();
+        check_overlap_cache();
         check_tiles(1);
         check_tiles(2);
         check_transform(17, 131, 11);
