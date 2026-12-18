@@ -366,6 +366,24 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
                 progress.advance();
             }
         }
+#ifdef RI_COMPACT_STRESS
+        if (unique && !multi && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+        {
+            // All filtering is finished. Keep the source alive until every
+            // component referring to this axis has been packed.
+            auto& pool = exx.lri.data_pool;
+            using Pack = typename std::decay<decltype(pool)>::type::mapped_type;
+            typename Pack::DerivativeCache shared;
+            pool.at(name + "s_" + suffix).compact_derivatives(shared);
+            if (stress)
+            {
+                for (int dir = 0; dir < 3; ++dir)
+                {
+                    pool.at(name + "Rs_" + suffix + std::to_string(dir) + "_").compact_derivatives(shared);
+                }
+            }
+        }
+#endif
         dm.clear();
     }
 }

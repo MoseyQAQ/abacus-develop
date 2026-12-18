@@ -122,9 +122,18 @@ void check(bool real_geometry, bool real_density)
         }
     }
     const auto compact = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    RI::Data_Pack<int, std::array<int, 3>, Scalar>::DerivativeCache shared;
+    for (auto& entry : exx.lri.data_pool)
+    {
+        if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)
+        {
+            entry.second.compact_derivatives(shared);
+        }
+    }
+    const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
     const auto restored = evaluate(RI::LRI_Cal_Mode::CPU, false);
     double error = 0;
-    for (const auto* result : {&gpu, &joint, &compact, &restored})
+    for (const auto* result : {&gpu, &joint, &compact, &packed, &restored})
     {
         if (cpu.size() != result->size())
         {
