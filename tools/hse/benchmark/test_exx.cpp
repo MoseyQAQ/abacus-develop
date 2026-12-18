@@ -66,6 +66,23 @@ void check_diagonal_columns()
         engine.build_il_from_k(0,left.at(0),v.at(0),m,columns);
         if (!m.totalSize || bool(m.d_array_1)!=sparse)
             throw std::runtime_error("Wrong intermediate panel selection");
+        if (m.h_array_1.size() != (sparse ? 4u : 0u))
+            throw std::runtime_error("Unexpected per-product pointer list");
+        // 与原集合路径核对列次序、偏移和中间量，包括只出现一次的列。
+        Engine::Product original;
+        engine.build_il_from_k(0,left.at(0),v.at(0),original,nullptr);
+        if (original.totalSize != m.totalSize || original.ptrList.at(0).size()!=m.ptrList.at(0).size())
+            throw std::runtime_error("Intermediate column count changed");
+        for (const auto& item : original.ptrList.at(0))
+            if (item.second.pos!=m.ptrList.at(0).at(item.first).pos)
+                throw std::runtime_error("Intermediate column offset changed");
+        std::vector<double> base(m.totalSize), actual(m.totalSize);
+        RI::GPU_Backend::download(m.totalSize,original.d_data,base.data(),queue);
+        RI::GPU_Backend::download(m.totalSize,m.d_data,actual.data(),queue);
+        RI::GPU_Backend::sync(queue);
+        for (std::size_t n=0; n<m.totalSize; ++n)
+            if (!(std::abs(base[n]-actual[n]) < 1e-12))
+                throw std::runtime_error("Intermediate column value changed");
         Engine::Result out, grad;
         engine.finish_ij(0,v.at(0),m,out);
         out.download(h,queue,1.0);

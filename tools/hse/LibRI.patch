@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1115 @@
+@@ -0,0 +1,1150 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -420,6 +420,12 @@
 +    bool panel_product(const TA& i, const Row& arow, Product& m, Result& out,
 +                       const Blocks& ds, Target target) const
 +    {
++        return panel_product(i,arow,m,out,ds,target,m.h_array_1.size());
++    }
++
++    bool panel_product(const TA& i, const Row& arow, Product& m, Result& out,
++                       const Blocks& ds, Target target, std::size_t products) const
++    {
 +        if (!std::is_same<T,double>::value && !std::is_same<T,std::complex<double>>::value)
 +            return false;
 +        if (arow.empty() || !m.totalSize) return false;
@@ -430,7 +436,7 @@
 +        const std::size_t limit = (96ul << 20) / sizeof(T);
 +        const std::size_t capacity = limit / (length + width);
 +        if (!capacity) return false;
-+        if (target == Target::intermediate && m.h_array_1.size() * 6 < columns.size() * arow.size())
++        if (target == Target::intermediate && products * 6 < columns.size() * arow.size())
 +            return false;
 +        std::size_t total = 0;
 +        for (const auto& ik : arow)
@@ -711,6 +717,35 @@
 +
 +    void build_il_from_k(const TA& i, const Row& arow, const Row& vrow, Product& m, const Reach* columns) const
 +    {
++        // The panel kernel needs the distinct columns in first-use order
++        // and the number of products, but no per-product pointers or sizes.
++#ifdef __CUDA
++        if (columns)
++        {
++            std::vector<unsigned char> seen(columns->width(),0);
++            std::size_t products = 0;
++            for (const auto& ik : arow)
++            {
++                const Mat& A = ik.second;
++                for (const auto& kl : Global_Func::find(density,ik.first.first))
++                {
++                    const Key l = shifted(kl.first,ik.first.second);
++                    const std::size_t slot = columns->index(l);
++                    if (!columns->marked(i,slot)) continue;
++                    ++products;
++                    if (seen[slot]) continue;
++                    seen[slot] = 1;
++                    m.insert_1st(i,l,{kl.second.shape[1],A.shape[0],A.shape[1]});
++                    m.h_array_1.pop_back();
++                }
++            }
++            if (!products) return;
++            Result unused;
++            if (panel_product(i,arow,m,unused,density,Target::intermediate,products)) return;
++            // No allocations occur before panel eligibility is known.
++            // Reuse the column offsets and rebuild the original product order.
++        }
++#endif
 +        // Only l reached through some V(i,j) B(j,l) can consume M(i,l).
 +        std::set<Key> used;
 +        if (!columns)
@@ -736,7 +771,7 @@
 +        if (!m.totalSize) return;
 +#ifdef __CUDA
 +        Result unused;
-+        if (panel_product(i, arow, m, unused, density, Target::intermediate)) return;
++        if (!columns && panel_product(i, arow, m, unused, density, Target::intermediate)) return;
 +#endif
 +        d.upload(queue);
 +        a.upload(queue);
@@ -1752,7 +1787,7 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -16,6 +19,94 @@
+@@ -16,6 +19,100 @@
  namespace RI
  {
  
@@ -1837,9 +1872,15 @@
 +        return true;
 +    }
 +
++    std::size_t width() const { return columns; }
++
 +    bool contains(TA i, const Key& key) const
 +    {
-+        const std::size_t col = index(key);
++        return marked(i,index(key));
++    }
++
++    bool marked(TA i, std::size_t col) const
++    {
 +        return col < columns && marks[i*columns + col] == generation;
 +    }
 +};
@@ -1847,7 +1888,7 @@
  template<typename TA, typename TC, typename Tdata>
  struct Data_Pack
  {
-@@ -24,6 +115,87 @@
+@@ -24,6 +121,87 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -1935,7 +1976,7 @@
  };
  
  
-@@ -40,6 +212,17 @@
+@@ -40,6 +218,17 @@
  		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
