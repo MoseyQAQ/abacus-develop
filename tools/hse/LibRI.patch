@@ -73,7 +73,7 @@
  
  	#ifdef __MKL_RI
  	const std::size_t mkl_threads = mkl_get_max_threads();
-@@ -55,6 +58,33 @@
+@@ -55,6 +58,35 @@
  	GPU_Backend::Context gpu_context(this->mpi_comm);
  	GPU_Backend::Queue &queue = gpu_context.queue();
  
@@ -83,20 +83,22 @@
 +        return t == Tag::a0b0_a1b1 || t == Tag::a0b0_a1b2 ||
 +               t == Tag::a0b0_a2b1 || t == Tag::a0b0_a2b2;
 +    });
-+    const bool sparse = exchange && MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1 &&
++    const bool standard = exchange &&
 +        typeid(*this->filter_atom) == typeid(Filter_Atom<TA,TAC>) &&
 +        typeid(*this->parallel) == typeid(Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>);
 +    // Avoid creating a full complex transpose before the real specialization.
-+    const bool real_done = sparse && labels.size() == 4 &&
++    const bool sparse = standard && MPI_Wrapper::mpi_get_size(this->mpi_comm) == 1;
++    const bool real_done = standard && labels.size() == 4 &&
++        (sparse || data_wrapper(Label::ab::a).split_centres) &&
 +        labels[0] == Tag::a0b0_a1b1 && labels[1] == Tag::a0b0_a1b2 &&
 +        labels[2] == Tag::a0b0_a2b1 && labels[3] == Tag::a0b0_a2b2 &&
-+        GPU_Data::try_real_exx(this->period, data_wrapper, Ds_result, fac_add_Ds, queue);
++        GPU_Data::try_real_exx(this->period, data_wrapper, Ds_result, fac_add_Ds, queue, this->mpi_comm);
 +    if (!real_done) data_wrapper.restore_inputs();
 +    if (!real_done)
 +#endif
 +        std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
 +#ifdef __DDLA_RI
-+    if (sparse)
++    if (sparse || real_done)
 +    {
 +        if (!real_done)
 +            GPU_Data::run_sparse_exx(labels, this->period, data_wrapper, Ds_a_transpose,
@@ -109,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1083 @@
+@@ -0,0 +1,1095 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -1092,7 +1094,7 @@
 +// Even a single nonzero imaginary component selects the full complex path.
 +template<class TA, class TC, class T>
 +bool try_real_exx(const TC&, const Data_Pack_Wrapper<TA,TC,T>&,
-+                   typename SparseExx<TA,TC,T>::Blocks&, T, GPU_Backend::Queue)
++                   typename SparseExx<TA,TC,T>::Blocks&, T, GPU_Backend::Queue, MPI_Comm)
 +{
 +    return false;
 +}
@@ -1100,7 +1102,7 @@
 +template<class TA, class TC, class Real>
 +bool try_real_exx(const TC& period, const Data_Pack_Wrapper<TA,TC,std::complex<Real>>& wrapper,
 +                   typename SparseExx<TA,TC,std::complex<Real>>::Blocks& result,
-+                   std::complex<Real> factor, GPU_Backend::Queue queue)
++                   std::complex<Real> factor, GPU_Backend::Queue queue, MPI_Comm comm)
 +{
 +    using Complex = std::complex<Real>;
 +    using Engine = SparseExx<TA,TC,Real>;
@@ -1114,6 +1116,18 @@
 +    auto& cp = wrapper(Block::a);
 +    if (!unpack_real(D,d) || !geometry_blocks(cp,c) || !geometry_blocks(wrapper(Block::a0b0),v))
 +        return false;
++    // Every contraction starts with a V row. Removing other ranks' rows
++    // partitions all four terms without splitting any inner product.
++    if (cp.split_centres)
++    {
++        const int rank = MPI_Wrapper::mpi_get_rank(comm);
++        const int ranks = MPI_Wrapper::mpi_get_size(comm);
++        for (auto it = v.begin(); it != v.end(); )
++        {
++            if (it->first % ranks != rank) it = v.erase(it);
++            else ++it;
++        }
++    }
 +    Blocks local;
 +    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
 +    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
@@ -1204,7 +1218,27 @@
 +#endif
  
  namespace RI
-@@ -298,4 +302,22 @@
+@@ -288,4 +292,19 @@
+ }
+ 
++// Restore the original LibRI distribution for a backend change or a
++// request for the full derivative Hamiltonian.
++template<class LRI>
++void restore_exx_derivative(LRI& lri, const std::string& key, const std::vector<Label::ab>& labels)
++{
++    auto& pack = lri.data_pool.at(key);
++    pack.materialize_stress();
++    if (pack.local_derivative)
++    {
++        pack.Ds_ab = lri.parallel->comm_tensors_map2(labels,pack.Ds_ab);
++        pack.index_Ds_ab = RI_Tools::get_index(pack.Ds_ab);
++        pack.local_derivative = false;
++    }
++}
++
+ template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
+ void Exx<TA,Tcell,Ndim,Tdata>::cal_force(
+@@ -298,4 +317,22 @@
  	assert(this->flag_finish.dCs);
  	assert(this->flag_finish.dVs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1220,56 +1254,56 @@
 +    for (std::size_t a = 0; a < Npos; ++a)
 +    {
 +        const auto axis = std::to_string(a) + "_";
-+        this->lri.data_pool.at("dCs_" + axis + save_names_suffix[3]).materialize_blocks();
-+        this->lri.data_pool.at("dVs_" + axis + save_names_suffix[4]).materialize_blocks();
++        restore_exx_derivative(this->lri,"dCs_" + axis + save_names_suffix[3],{Label::ab::a,Label::ab::b});
++        restore_exx_derivative(this->lri,"dVs_" + axis + save_names_suffix[4],{Label::ab::a0b0});
 +    }
 +    ExxProgress progress("Force", 6 * Npos, MPI_Wrapper::mpi_get_rank(this->mpi_comm) == 0);
 +
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
-@@ -317,4 +339,5 @@
+@@ -317,4 +354,5 @@
  				this->dHs[ipos][0],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -323,4 +346,5 @@
+@@ -323,4 +361,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -332,4 +356,5 @@
+@@ -332,4 +371,5 @@
  				this->dHs[ipos][0],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -356,4 +381,5 @@
+@@ -356,4 +396,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -365,4 +391,5 @@
+@@ -365,4 +406,5 @@
  				this->dHs[ipos][1],
  				-1.0);
 +            progress.advance();
  
  			this->lri.cal_loop3(
-@@ -371,4 +398,5 @@
+@@ -371,4 +413,5 @@
  				this->dHs[ipos][1],
  				1.0);
 +            progress.advance();
  
  			this->post_2D.cal_force(
-@@ -388,4 +416,5 @@
+@@ -388,4 +431,5 @@
  		this->force[ipos] = this->post_2D.reduce_force(force_ipos);
  	} // end for(ipos)
 +    progress.finish();
  }
  
-@@ -402,6 +431,27 @@
+@@ -402,6 +446,27 @@
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
 -
@@ -1292,32 +1326,32 @@
 +        for (std::size_t b = 0; b < Npos; ++b)
 +        {
 +            const auto axis = std::to_string(a) + "_" + std::to_string(b) + "_";
-+            this->lri.data_pool.at("dCRs_" + axis + save_names_suffix[3]).materialize_stress();
-+            this->lri.data_pool.at("dVRs_" + axis + save_names_suffix[4]).materialize_stress();
++            restore_exx_derivative(this->lri,"dCRs_" + axis + save_names_suffix[3],{Label::ab::a,Label::ab::b});
++            restore_exx_derivative(this->lri,"dVRs_" + axis + save_names_suffix[4],{Label::ab::a0b0});
 +        }
 +
 +    this->stress = Tensor<Tdata>({Npos, Npos});
  
  	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
-@@ -420,4 +470,5 @@
+@@ -420,4 +485,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
-@@ -429,4 +480,5 @@
+@@ -429,4 +495,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
-@@ -438,4 +490,5 @@
+@@ -438,4 +505,5 @@
  				this->dHRs[ipos0][ipos1],
  				1.0);
 +            progress.advance();
  
  			this->stress(ipos0,ipos1) = post_2D.cal_energy(
-@@ -446,4 +499,5 @@
+@@ -446,4 +514,5 @@
  				this->dHRs[ipos0][ipos1].clear();
  		}
 +    progress.finish();
@@ -1325,7 +1359,7 @@
  
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,296 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1569,7 +1603,8 @@
 +        const std::size_t c_passes = force ? 8 : 4;
 +        const std::size_t v_passes = 1 + (force ? 2 : 0) + (stress ? 1 : 0);
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
-+        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size());
++        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size(),
++                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
 +        coefficients(true, dc, c_support, progress);
 +        coulomb(dv, v_support, progress);
@@ -1592,7 +1627,17 @@
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
 +        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
-+        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
++        const auto& post = exx.post_2D.saves.at("Ds_"+names[2]);
++        // The post-processing density is unscreened and distributed. Gather
++        // it only once, after the last electronic iteration.
++        typename SparseExx<TA,std::array<Cell,N>,T>::Blocks full;
++        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1)
++        {
++            std::set<TA> atoms;
++            for (const auto& atom : exx.atoms_pos) atoms.insert(atom.first);
++            full = Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm,post,atoms,atoms);
++        }
++        const auto& Y = MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1 ? full : post;
 +        if (!std::is_same<T,Real>::value)
 +        {
 +            using Kernel = GradientKernel<TA,Cell,N,T,Real>;
@@ -1623,7 +1668,7 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -24,6 +27,82 @@
+@@ -24,6 +27,85 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -1634,6 +1679,9 @@
 +
 +    // The ABACUS caller opts in only after filtering and folding images.
 +    // Derivatives may be mixed. Geometry is packed only as a complete set.
++    // C may be shared by all ranks while dC and dV stay on their owner.
++    bool split_centres = false;
++    bool local_derivative = false;
 +    using Scalar = Tdata;
 +    using RealTensor = Tensor<Tdata_real>;
 +    using DerivativeCache = std::map<const Tdata*, RealTensor>;
@@ -1706,7 +1754,7 @@
  };
  
  
-@@ -40,6 +119,17 @@
+@@ -40,6 +122,17 @@
  		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
@@ -1726,11 +1774,13 @@
  };
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -68,6 +68,9 @@
+@@ -68,6 +68,11 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
-+	this->data_pool[save_name].stress_weights.clear();
++	this->data_pool[save_name].split_centres = false;
++    this->data_pool[save_name].local_derivative = false;
++    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
 +	this->data_pool[save_name].real_transpose.clear();
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);

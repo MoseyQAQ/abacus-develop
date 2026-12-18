@@ -335,7 +335,8 @@ void set_compact_stress(LRI& lri, const UnitCell& ucell, const Blocks& dm, int d
             }
         }
     }
-    lri.set_tensors_map2(kept, labels, {{"flag_period", false}, {"flag_filter", false}}, key);
+    lri.set_tensors_map2(kept, labels, {{"flag_period", false}, {"flag_filter", false}, {"flag_comm", false}}, key);
+    lri.data_pool.at(key).local_derivative = RI::MPI_Wrapper::mpi_get_size(lri.mpi_comm) > 1;
     lri.data_pool.at(key).stress_weights = std::move(weights);
 }
 
@@ -366,7 +367,7 @@ void compact_derivatives(Pool& pool, const std::string& name, bool stress)
 template<class Exx, class Blocks>
 void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gradients,
                      const std::vector<RI::Label::ab>& labels, const std::string& name,
-                     double grad_cut, double stress_cut, bool stress, bool unique,
+                     double grad_cut, double stress_cut, bool stress, bool unique, bool split_centres,
                      ExxProgress& progress)
 {
     const bool multi = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1;
@@ -380,7 +381,10 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
             if (prefilter)
             {
                 const Blocks kept = screen(exx.lri, data, labels, threshold);
-                exx.lri.set_tensors_map2(kept, labels, {{"flag_filter", false}}, key);
+                exx.lri.set_tensors_map2(kept, labels, {{"flag_filter", false}, {"flag_comm", !split_centres}}, key);
+#ifdef RI_COMPACT_STRESS
+                exx.lri.data_pool.at(key).local_derivative = split_centres;
+#endif
             }
             else
             {
@@ -395,7 +399,7 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
             {
                 const std::string key = name + "Rs_" + suffix + std::to_string(dir) + "_";
 #ifdef RI_COMPACT_STRESS
-                if (unique && !multi && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+                if (unique && (!multi || split_centres) && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
                 {
                     set_compact_stress(exx.lri, ucell, dm, dir, labels, stress_cut, key);
                     progress.advance();
@@ -464,13 +468,45 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, period);
     }
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>>
-        list_As_Vs = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, period_Vs, 2, false);
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>>
-        list_As_Cs = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, period_Cs, 2, false);
-
-    // One task per local integral centre or tensor component handed to LibRI.
-    const bool multi = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm) > 1;
+    const bool unique_v = exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
+    const bool unique_c = exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm);
+    const bool multi = ranks > 1;
+    bool split_centres = false;
+#ifdef RI_COMPACT_STRESS
+    // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
+    // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
+    auto& lri = this->exx_lri.lri;
+    if (ranks == 2 && unique_c && unique_v && !this->info.unfold_hybrid_images &&
+        inp.nspin == 1 && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+        inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
+        std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
+        typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
+    {
+        const auto& layout = lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
+        const std::size_t images = atoms.size() * period[0] * period[1] * period[2];
+        int full = layout.a01.size() == atoms.size() && layout.a2.size() == images && layout.b01.size() == images;
+        RI::MPI_Wrapper::mpi_allreduce(full, MPI_MIN, this->mpi_comm);
+        split_centres = full != 0;
+    }
+#endif
+    const auto distribute = [&](const std::array<Tcell,Ndim>& range)
+    {
+        auto list = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms, range, 2, false);
+        if (split_centres)
+        {
+            // 轮流分配原子，避免同种重元素集中在一个进程。
+            list.first.clear();
+            for (int i = RI::MPI_Wrapper::mpi_get_rank(this->mpi_comm); i < ucell.nat; i += ranks)
+            {
+                list.first.push_back(i);
+            }
+            list.second[0] = RI::Divide_Atoms::traversal_atom_period(atoms, range);
+        }
+        return list;
+    };
+    const auto list_As_Vs = distribute(period_Vs);
+    const auto list_As_Cs = distribute(period_Cs);
     const bool report = GlobalV::MY_RANK == 0;
     std::size_t tasks = 2 * (1 + (cal_dCV ? 3 : 0) + (calculate_stress ? 9 : 0));
     for (const auto& settings : this->coulomb_settings)
@@ -535,7 +571,6 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         LRI_CV_Tools::write_Vs_abf(Vs, PARAM.globalv.global_out_dir + "Vs");
     }
-    const bool unique_v = exx_ions::unique_images(period_Vs, this->exx_lri.lri.period);
     const std::vector<RI::Label::ab> v_labels{RI::Label::ab::a0b0};
     if (!use_retained_images)
     {
@@ -553,7 +588,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         dVs.clear();
         exx_ions::set_derivatives(this->exx_lri, ucell, ordered, v_labels, "dV",
                                   this->info.V_grad_threshold, this->info.V_grad_R_threshold,
-                                  calculate_stress, unique_v, progress);
+                                  calculate_stress, unique_v, split_centres, progress);
         this->exx_lri.flag_finish.dVs = true;
         this->exx_lri.flag_finish.dVRs = calculate_stress;
     }
@@ -613,7 +648,6 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         object.second.cv.clear_cache();
     }
-    const bool unique_c = exx_ions::unique_images(period_Cs, this->exx_lri.lri.period);
     const std::vector<RI::Label::ab> c_labels{RI::Label::ab::a, RI::Label::ab::b};
     if (multi && unique_c)
     {
@@ -622,9 +656,10 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     this->exx_lri.set_Cs(Cs, this->info.C_threshold);
     Cs.clear();
 #ifdef RI_COMPACT_STRESS
-    if (!multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+    if ((!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
     {
         auto& pool = this->exx_lri.lri.data_pool;
+        pool.at("Cs_").split_centres = split_centres;
         pool.at("Cs_").compact_geometry();
         pool.at("Vs_").compact_geometry();
         if (cal_dCV && unique_v)
@@ -640,9 +675,9 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         dCs.clear();
         exx_ions::set_derivatives(this->exx_lri, ucell, ordered, c_labels, "dC",
                                   this->info.C_grad_threshold, this->info.C_grad_R_threshold,
-                                  calculate_stress, unique_c, progress);
+                                  calculate_stress, unique_c, split_centres, progress);
 #ifdef RI_COMPACT_STRESS
-        if (unique_c && !multi && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
+        if (unique_c && (!multi || split_centres) && this->exx_lri.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
         {
             exx_ions::compact_derivatives(this->exx_lri.lri.data_pool, "dC", calculate_stress);
         }
