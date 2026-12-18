@@ -21,6 +21,8 @@
 #include <functional>
 #include <pthread.h>
 
+class ExxProgress;
+
 template<typename Tdata>
 class LRI_CV
 {
@@ -68,20 +70,23 @@ public:
         const UnitCell &ucell,
         const std::vector<TA> &list_A0,
         const std::vector<TAC> &list_A1,
-        const std::map<std::string,bool> &flags);						// "writable_Vws"
+        const std::map<std::string,bool> &flags,
+        ExxProgress* progress = nullptr);						// "writable_Vws"
     std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>>
     cal_dVs(
         const UnitCell &ucell,
         const std::vector<TA> &list_A0,
         const std::vector<TAC> &list_A1,
-        const std::map<std::string,bool> &flags);						// "writable_dVws"
+        const std::map<std::string,bool> &flags,
+        ExxProgress* progress = nullptr);						// "writable_dVws"
     std::pair<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>,
               std::map<TA, std::map<TAC, std::array<RI::Tensor<Tdata>, 3>>>>
     cal_Cs_dCs(
         const UnitCell &ucell,
         const std::vector<TA> &list_A0,
         const std::vector<TAC> &list_A1,
-        const std::map<std::string,bool> &flags);						// "cal_dC", "writable_Cws", "writable_dCws", "writable_Vws", "writable_dVws"
+        const std::map<std::string,bool> &flags,
+        ExxProgress* progress = nullptr);						// "cal_dC", "writable_Cws", "writable_dCws", "writable_Vws", "writable_dVws"
 
     size_t get_index_abfs_size(const size_t &iat){return this->index_abfs[iat].count_size; }
 
@@ -128,7 +133,8 @@ private:
         const std::vector<TAC>& list_A1,
         const std::map<std::string, bool>& flags,
         const T_func_cal_Rcut& func_cal_Rcut,
-        const T_func_DPcal_data<Tresult>& func_DPcal_data);
+        const T_func_DPcal_data<Tresult>& func_DPcal_data,
+        ExxProgress* progress);
 
     double cal_V_Rcut(const int it0, const int it1);
     double cal_C_Rcut(const int it0, const int it1);

@@ -108,7 +108,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,952 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -508,11 +508,12 @@
 +    // Contract the free orbital pair with the other density instead of A.
 +    // This gives the coefficient of dA for *all* displacement/strain axes.
 +    // No screening of the second (post-processing) density is allowed.
-+    template<class Consume>
-+    void gradient(const Blocks& second, bool cross, Consume consume) const
++    template<class Progress, class Consume>
++    void gradient(const Blocks& second, bool cross, Progress& progress, Consume consume) const
 +    {
-+        for (const auto& row : left)
++        for (auto it = left.begin(); it != left.end(); ++it, progress.advance())
 +        {
++            const auto& row = *it;
 +            const TA& i = row.first;
 +            Product m;
 +            if (cross) build_crossed(i, row.second, true, m);
@@ -668,11 +669,12 @@
 +        single(dim, GPU_Backend::Trans, GPU_Backend::Trans, m.d_array_2, w.d_array_2, out.d_array);
 +    }
 +
-+    template<class Consume>
-+    void gradient_v(const SparseExx& other, bool cross, Consume consume) const
++    template<class Progress, class Consume>
++    void gradient_v(const SparseExx& other, bool cross, Progress& progress, Consume consume) const
 +    {
-+        for (const auto& row : left)
++        for (auto it = left.begin(); it != left.end(); ++it, progress.advance())
 +        {
++            const auto& row = *it;
 +            const TA& i = row.first;
 +            const Row& vrow = Global_Func::find(coulomb, i);
 +            if (vrow.empty()) continue;
@@ -1061,18 +1063,16 @@
 +#endif
 --- a/include/RI/physics/Exx.hpp
 +++ b/include/RI/physics/Exx.hpp
-@@ -12,6 +12,9 @@
- #include "./symmetry/Filter_Atom_Symmetry.h"
+@@ -13,4 +13,8 @@
  
  #include <cassert>
++#include "source_lcao/module_ri/exx_progress.h"
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
 +#include "Exx_Gradient.h"
 +#endif
  
  namespace RI
- {
-@@ -297,6 +300,16 @@
- 	assert(this->flag_finish.Ds);
+@@ -298,4 +302,16 @@
  	assert(this->flag_finish.dCs);
  	assert(this->flag_finish.dVs);
 +#if defined(__GPU_RI) && defined(__DDLA_RI)
@@ -1085,11 +1085,53 @@
 +        return;
 +    }
 +#endif
++    ExxProgress progress("Force", 6 * Npos, MPI_Wrapper::mpi_get_rank(this->mpi_comm) == 0);
++
  
  	for(const Label::ab label : {Label::ab::a1b1, Label::ab::a1b2, Label::ab::a2b1, Label::ab::a2b2})
- 		this->lri.data_ab_name[label] = "Ds_"+save_names_suffix[2];
-@@ -401,8 +414,27 @@
- 	assert(this->flag_finish.Ds);
+@@ -317,4 +333,5 @@
+ 				this->dHs[ipos][0],
+ 				-1.0);
++            progress.advance();
+ 
+ 			this->lri.cal_loop3(
+@@ -323,4 +340,5 @@
+ 				this->dHs[ipos][0],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
+@@ -332,4 +350,5 @@
+ 				this->dHs[ipos][0],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->post_2D.cal_force(
+@@ -356,4 +375,5 @@
+ 				this->dHs[ipos][1],
+ 				-1.0);
++            progress.advance();
+ 
+ 			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
+@@ -365,4 +385,5 @@
+ 				this->dHs[ipos][1],
+ 				-1.0);
++            progress.advance();
+ 
+ 			this->lri.cal_loop3(
+@@ -371,4 +392,5 @@
+ 				this->dHs[ipos][1],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->post_2D.cal_force(
+@@ -388,4 +410,5 @@
+ 		this->force[ipos] = this->post_2D.reduce_force(force_ipos);
+ 	} // end for(ipos)
++    progress.finish();
+ }
+ 
+@@ -402,6 +425,27 @@
  	assert(this->flag_finish.dCRs);
  	assert(this->flag_finish.dVRs);
 -
@@ -1104,6 +1146,8 @@
 +        return;
 +    }
 +#endif
++    ExxProgress progress("Stress", 3 * Npos * Npos, MPI_Wrapper::mpi_get_rank(this->mpi_comm) == 0);
++
 +
 +	// A caller may switch backends or request the full stress Hamiltonian.
 +    for (std::size_t a = 0; a < Npos; ++a)
@@ -1117,10 +1161,33 @@
 +    this->stress = Tensor<Tdata>({Npos, Npos});
  
  	this->lri.data_ab_name[Label::ab::a1b1] = this->lri.data_ab_name[Label::ab::a2b1] = "Ds_"+save_names_suffix[2];
- 	for(std::size_t ipos0=0; ipos0<Npos; ++ipos0)
+@@ -420,4 +464,5 @@
+ 				this->dHRs[ipos0][ipos1],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->lri.data_ab_name[Label::ab::a   ] = "Cs_"+save_names_suffix[0];
+@@ -429,4 +474,5 @@
+ 				this->dHRs[ipos0][ipos1],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->lri.data_ab_name[Label::ab::a0b0] = "Vs_"+save_names_suffix[1];
+@@ -438,4 +484,5 @@
+ 				this->dHRs[ipos0][ipos1],
+ 				1.0);
++            progress.advance();
+ 
+ 			this->stress(ipos0,ipos1) = post_2D.cal_energy(
+@@ -446,4 +493,5 @@
+ 				this->dHRs[ipos0][ipos1].clear();
+ 		}
++    progress.finish();
+ }
+ 
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,236 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1186,7 +1253,7 @@
 +    // on the right. X is filtered, Y is the conjugated post-processing D.
 +    // Diagonal: X_ij Y_kl or Y_ij X_kl. Cross: X_il Y_kj or Y_il X_kj.
 +    void coefficients(bool reverse, const std::vector<const Pack*>& derivatives,
-+                      const Blocks& support) const
++                      const Blocks& support, ExxProgress& progress) const
 +    {
 +        const Blocks V = orient(V0, reverse, false);
 +        const Blocks X = orient(X0, reverse, false);
@@ -1220,18 +1287,18 @@
 +        };
 +        // Only the first diagonal term and one crossed orientation enter
 +        // the strain derivative. Share these with the force calculation.
-+        x.gradient(Y, false, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
++        x.gradient(Y, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,true); });
 +        if (force)
-+            y.gradient(X, false, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
++            y.gradient(X, false, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,false); });
 +        if (force || reverse)
-+            x.gradient(Y, true, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
++            x.gradient(Y, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,false,reverse); });
 +        if (force || !reverse)
-+            y.gradient(X, true, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
++            y.gradient(X, true, progress, [&](const TA& i, const Key& k, const Mat& g){ apply(i,k,g,true,!reverse); });
 +    }
 +
 +    // Derivatives of the screened Coulomb interaction have support
 +    // independent of V itself. Accumulate with the original centre signs.
-+    void coulomb(const std::vector<const Pack*>& derivatives, const Blocks& support) const
++    void coulomb(const std::vector<const Pack*>& derivatives, const Blocks& support, ExxProgress& progress) const
 +    {
 +        const auto Ct = LRI_Cal_Aux::cal_Ds_transpose(C);
 +        const auto& X = X0;
@@ -1267,17 +1334,17 @@
 +            [&](const Buffer& data, const Blocks& rows) {
 +                const Engine xb{exx.period, queue, data, rows, C, support, X, unused, U(1)};
 +                const Engine yb{exx.period, queue, data, rows, C, support, Y, unused, U(1)};
-+                xb.gradient_v(yb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,force,false,true); });
++                xb.gradient_v(yb, true, progress, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,force,false,true); });
 +                if (force)
-+                    yb.gradient_v(xb, true, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,true,false); });
++                    yb.gradient_v(xb, true, progress, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,true,false); });
 +            },
 +            [&](const Buffer& data) {
 +                const Engine x{exx.period, queue, data, Ct, Ct, support, X, unused, U(1)};
 +                const Engine y{exx.period, queue, data, Ct, Ct, support, Y, unused, U(1)};
 +                if (stress)
-+                    y.gradient_v(x, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,false,true); });
++                    y.gradient_v(x, false, progress, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,false,false,true); });
 +                if (force)
-+                    x.gradient_v(y, false, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,true,true,false); });
++                    x.gradient_v(y, false, progress, [&](const TA& i, const Key& j, const Mat& g){ accumulate(i,j,g,true,true,false); });
 +            });
 +    }
 +
@@ -1313,9 +1380,16 @@
 +            collect(dc[n]->Ds_ab, c_support);
 +            collect(dv[n]->Ds_ab, v_support);
 +        }
-+        coefficients(false, dc, c_support);
-+        coefficients(true, dc, c_support);
-+        coulomb(dv, v_support);
++        // Both orientations visit every supported C centre. The V derivative
++        // walks C rows, including rows split between device uploads.
++        const std::size_t c_passes = force ? 8 : 4;
++        const std::size_t v_passes = 1 + (force ? 2 : 0) + (stress ? 1 : 0);
++        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
++        ExxProgress progress(label, c_passes * c_support.size() + v_passes * C.size());
++        coefficients(false, dc, c_support, progress);
++        coefficients(true, dc, c_support, progress);
++        coulomb(dv, v_support, progress);
++        progress.finish();
 +    }
 +};
 +
