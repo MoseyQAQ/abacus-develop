@@ -2,6 +2,7 @@
 #define ESOLVER_KS_LCAO_H
 
 #include "esolver_ks.h"
+#include "source_hsolver/overlap_cache.h"
 #include "source_basis/module_nao/two_center_bundle.h" // nao basis
 #include "source_cell/record_adj.h"                    // adjacent atoms
 #include "source_hamilt/module_gint/gint_info.h"
@@ -108,6 +109,7 @@ class ESolver_KS_LCAO : public ESolver_KS
 
     //! NAO orbitals: 2D block-cyclic distribution info
     Parallel_Orbitals pv;
+    hsolver::OverlapCache<TK> overlap_cache_;
 
     //! Canonical global ordering and atom slices of the LCAO basis.
     std::unique_ptr<BasisFlattenedIndexing> basis_index_;

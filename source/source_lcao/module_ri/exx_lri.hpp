@@ -9,6 +9,7 @@
 #include "lri_cv_tools.h"
 #include "exx_lri.h"
 #include "exx_progress.h"
+#include "real_exchange.h"
 #include "hybrid_image_domain.h"
 #include "source_base/parallel_reduce.h"
 #include "source_base/sph_bessel_recursive.h"
@@ -490,8 +491,9 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
     // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
     auto& lri = this->exx_lri.lri;
+    const bool collinear = inp.nspin == 1 || inp.nspin == 2;
     if (ranks == 2 && unique_c && unique_v && !this->info.unfold_hybrid_images &&
-        inp.nspin == 1 && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+        collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
         inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
         std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
         typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
@@ -521,6 +523,11 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     const auto list_As_Vs = distribute(period_Vs);
     const auto list_As_Cs = distribute(period_Cs);
     const bool is_root = GlobalV::MY_RANK == 0;
+    if (is_root && ranks == 2 && inp.nspin == 2)
+    {
+        std::cout << " EXX nspin=2 split_centres=" << split_centres
+                  << " unique_c=" << unique_c << " unique_v=" << unique_v << std::endl;
+    }
     std::size_t tasks = 2 * (1 + (cal_dCV ? 3 : 0) + (calculate_stress ? 9 : 0));
     for (const auto& settings : this->coulomb_settings)
     {
@@ -1247,6 +1254,15 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
         const std::string suffix = ((PARAM.inp.cal_force || PARAM.inp.cal_stress) ? std::to_string(is) : "");
 
         this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, suffix);
+#if defined(__GPU_RI) && defined(__DDLA_RI) && defined(RI_REAL_BLOCK_REDUCTION)
+        if (!p_symrot && !this->info.unfold_hybrid_images
+            && exx_real::deliver(this->exx_lri,suffix,judge[is],this->Hexxs[is]))
+        {
+            this->Eexx += std::real(this->exx_lri.energy);
+            post_process_Hexx(this->Hexxs[is]);
+            continue;
+        }
+#endif
         this->exx_lri.cal_Hs({ "","",suffix });
 
         if (this->info.unfold_hybrid_images)

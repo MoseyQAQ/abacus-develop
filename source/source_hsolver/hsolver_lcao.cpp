@@ -3,6 +3,7 @@
 #include "diag_sk_cut.h"
 
 #include "source_base/matrix_block.h"
+#include "source_base/parallel_reduce.h"
 
 #ifdef __MPI
 #include "source_base/module_external/scalapack_connector.h"
@@ -66,7 +67,7 @@ void HSolverLCAO<TK>::solve(HSMatrix<TK>& hs,
 #ifdef __CUDA
             if (this->method == "cusolver" && this->world_nproc > 1)
             {
-                this->parakSolve_cusolver(hs, psi, pes);
+                this->parakSolve_cusolver(hs, psi, pes, nspin);
             } else
 #endif
             if (this->kpar_lcao > 1
@@ -299,7 +300,7 @@ void HSolverLCAO<T>::parakSolve(HSMatrix<T>& hs,
 template <typename T>
 void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
                                             psi::Psi<T>& psi,
-                                            elecstate::ElecState* pes)
+                                            elecstate::ElecState* pes, int nspin)
 {
     ModuleBase::timer::start("HSolverLCAO", "parakSolve");
     // GPU device is already bound by DeviceContext::init() in read_input.cpp
@@ -370,16 +371,34 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
     std::vector<T> sk_mat; // temporary storage for S(k) matrix collected from all processes
     constexpr int DESCRIPTOR_ENTRY_COUNT = 9;
     constexpr int DESCRIPTOR_BLACS_CONTEXT_INDEX = 1;
-    // In each iteration, we process total_active_ranks k-points.
-    for(int ik_start = 0; ik_start < nks; ik_start += total_active_ranks)
+    using Cache = OverlapCache<T>;
+    int mode = Cache::disabled;
+    if (world_size == 2)
     {
+        if (overlap_cache_ && pes->klist && overlap_cutoff == 0.0)
+        {
+            mode = overlap_cache_->prepare(pes->klist->kvec_d, pes->klist->isk, nks, nspin,
+                                           nrow, this->ParaV->para_2d().desc(), active_ranks);
+        }
+        // 任一进程未命中时两边一起重收，不能只在一侧跳过集合通信。
+        Parallel_Reduce::reduce_min(mode);
+    }
+    const bool cached = mode != Cache::disabled;
+    if (!cached && overlap_cache_) overlap_cache_->clear();
+    const int points = cached ? nks / nspin : nks;
+    const auto owner = [&](int ik) { return active_ranks[(ik % points) % total_active_ranks]; };
+    int ik_end = 0;
+    for (int ik_start = 0; ik_start < nks; ik_start = ik_end)
+    {
+        // 奇数 k 点时也不跨自旋拼批，两自旋的同一 k 点始终归同一进程。
+        ik_end = std::min(ik_start + total_active_ranks, (ik_start / points + 1) * points);
         int kpt_assigned = -1; // the k-point assigned to the current MPI process in this iteration
         // Compute and gather the hk and sk matrices distributed across different processes in parallel,
         // preparing for subsequent transfer to the GPU for computation.
-        for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
+        for(int ik = ik_start; ik < ik_end; ik++)
         {
             // `is_active` indicates whether this MPI process is assigned to compute the current k-point
-            bool is_active = world_rank == active_ranks[ik % total_active_ranks];
+            bool is_active = world_rank == owner(ik);
             if (is_active)
             {
                 kpt_assigned = ik;
@@ -402,10 +421,19 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
                       const_cast<int*>(mat_para_global.desc()),
                       hk_local_ptr, 1, 1, desc_tmp,
                       mat_para_global.ictxt());
-            Cpxgemr2d(nrow, ncol, sk_2D.p, 1, 1,
-                      const_cast<int*>(mat_para_global.desc()),
-                      sk_local_ptr, 1, 1, desc_tmp,
-                      mat_para_global.ictxt());
+            const int index = ik % points;
+            if (mode == Cache::reuse || ik >= points)
+            {
+                if (is_active) sk_mat = overlap_cache_->original(index);
+            }
+            else
+            {
+                Cpxgemr2d(nrow, ncol, sk_2D.p, 1, 1,
+                          const_cast<int*>(mat_para_global.desc()),
+                          sk_local_ptr, 1, 1, desc_tmp,
+                          mat_para_global.ictxt());
+                if (cached && is_active) overlap_cache_->save(index, sk_mat);
+            }
         }
 
         // diagonalize the Hamiltonian matrix using cusolver
@@ -424,9 +452,9 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
         }
 
         // transfer the eigenvectors and eigenvalues to all processes
-        for(int ik = ik_start; ik < ik_start + total_active_ranks && ik < nks; ik++)
+        for(int ik = ik_start; ik < ik_end; ik++)
         {
-            int root = active_ranks[ik % total_active_ranks];
+            int root = owner(ik);
             MPI_Bcast(&(pes->ekb(ik, 0)), nbands, MPI_DOUBLE, root, MPI_COMM_WORLD);
             int desc_pool[DESCRIPTOR_ENTRY_COUNT];
             const int* const psi_local_descriptor = psi_para_local.desc();
@@ -456,6 +484,7 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
         }
     }
 
+    if (cached) overlap_cache_->finish();
     MPI_Comm_free(&self_comm);
     ModuleBase::timer::end("HSolverLCAO", "parakSolve");
 }

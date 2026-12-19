@@ -113,9 +113,9 @@ extern std::array<T, N> negative(const std::array<T, N>& v_in);
 
 // template<typename T> T transpose12(const T &c_in);
 template <typename Tdata>
-RI::Tensor<Tdata> transpose12(const RI::Tensor<Tdata>& c_in);
+RI::Tensor<Tdata> transpose12(const RI::Tensor<Tdata>& c_in, bool negate);
 template <typename T, std::size_t N>
-std::array<T, N> transpose12(const std::array<T, N>& c_in);
+std::array<T, N> transpose12(const std::array<T, N>& c_in, bool negate);
 
 template <typename T, std::size_t N>
 extern std::array<std::vector<T>, N> change_order(std::vector<std::array<T, N>>&& ds_in);

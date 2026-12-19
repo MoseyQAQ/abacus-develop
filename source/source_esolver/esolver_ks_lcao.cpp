@@ -202,6 +202,7 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell &ucell, const int istep, const
 
     // 6) initialize the Hamiltonian operators
     // Rebuild the Hamiltonian on each call to before_scf.
+    overlap_cache_.clear();
     if (this->p_hamilt != nullptr)
     {
         delete this->p_hamilt;
@@ -527,6 +528,11 @@ void ESolver_KS_LCAO<TK, TR>::hamilt2rho_single(
         hsolver::HSolverLCAO<TK> hsolver_lcao_obj(
             &(this->pv), this->inp_->ks_solver, PARAM.globalv.kpar_lcao, PARAM.globalv.nlocal, this->inp_->nbands,
             this->inp_->nelec, this->inp_->device == "gpu", GlobalV::NPROC, GlobalV::MY_RANK, this->inp_->lcao_sk_cut);
+        if (this->inp_->esolver_type == "ksdft" && exx_info_.info_global.cal_exx
+            && !this->inp_->sc_mag_switch && !this->inp_->rdmft && !skip_charge)
+        {
+            hsolver_lcao_obj.set_overlap_cache(overlap_cache_);
+        }
         // the eigensolvers only ever ask the Hamiltonian for H(k) and S(k)
         hamilt::HamiltHSMatrix<TK> hs(static_cast<hamilt::Hamilt<TK> *>(this->p_hamilt));
         hsolver_lcao_obj.solve(
@@ -692,6 +698,7 @@ void ESolver_KS_LCAO<TK, TR>::after_scf(UnitCell &ucell, const int istep, const 
 {
     ModuleBase::TITLE("ESolver_KS_LCAO", "after_scf");
     ModuleBase::timer::start("ESolver_KS_LCAO", "after_scf");
+    overlap_cache_.clear();
     this->istep_ = istep;
 
     hamilt::HamiltLCAO<TK, TR>* hamilt_lcao = dynamic_cast<hamilt::HamiltLCAO<TK, TR> *>(this->p_hamilt);

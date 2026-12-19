@@ -62,35 +62,71 @@ bool real_at_invariant_k(const ModuleBase::Vector3<double> &k, const std::vector
     return residual <= 4 * eps * std::sqrt(matrix.size()) * scale;
 }
 
+// Collinear spins have independent k,-k pairs. The weight sum is two
+// for a spin-degenerate list and one for each explicit spin channel.
 template <typename T>
-bool time_reversal_density(const K_Vectors &mesh, const std::vector<const std::vector<T> *> &matrices)
+std::array<int, 2> time_reversal_density(const int nspin,
+                                         const int full,
+                                         const std::vector<int>& isk,
+                                         const std::vector<ModuleBase::Vector3<double>>& kvec,
+                                         const std::vector<double>& wk,
+                                         const std::vector<const std::vector<T>*>& matrices)
 {
-    const int full = mesh.get_nkstot_nospin();
-    const int count = mesh.get_nks();
-    if (full <= count || matrices.size() != static_cast<size_t>(count) || mesh.kvec_d.size() < matrices.size() ||
-        mesh.wk.size() < matrices.size())
+    const size_t count = matrices.size();
+    if ((nspin != 1 && nspin != 2) || full <= 0 || count == 0 || isk.size() < count ||
+        kvec.size() < count || wk.size() < count)
     {
-        return false;
+        return {0, 0};
     }
-    int covered = 0;
-    for (int ik = 0; ik < count; ++ik)
+    std::array<int, 2> valid = {1, nspin == 2};
+    std::array<int, 2> covered = {0, 0};
+    std::array<int, 2> points = {0, 0};
+    const double degeneracy = nspin == 1 ? 2.0 : 1.0;
+    const double tolerance = 16 * std::numeric_limits<double>::epsilon() * full;
+    for (size_t ik = 0; ik < count; ++ik)
     {
-        const double weight = 0.5 * mesh.wk[ik] * full;
-        const double tolerance = 16 * std::numeric_limits<double>::epsilon() * full;
-        if (std::abs(weight - 2) <= tolerance)
+        const int spin = isk[ik];
+        if (spin < 0 || spin >= nspin)
         {
-            covered += 2;
+            return {0, 0};
         }
-        else if (std::abs(weight - 1) <= tolerance && real_at_invariant_k(mesh.kvec_d[ik], *matrices[ik]))
+        ++points[spin];
+        const double weight = wk[ik] * full / degeneracy;
+        const ModuleBase::Vector3<double>& k = kvec[ik];
+        if (!matrices[ik] || matrices[ik]->empty() || !std::isfinite(k.x) ||
+            !std::isfinite(k.y) || !std::isfinite(k.z))
         {
-            ++covered;
+            valid[spin] = 0;
+        }
+        else if (std::abs(weight - 2) <= tolerance)
+        {
+            if (nspin == 2)
+            {
+                for (const T& value : *matrices[ik])
+                {
+                    if (!std::isfinite(std::real(value)) || !std::isfinite(std::imag(value)))
+                    {
+                        valid[spin] = 0;
+                        break;
+                    }
+                }
+            }
+            covered[spin] += 2;
+        }
+        else if (std::abs(weight - 1) <= tolerance && real_at_invariant_k(k, *matrices[ik]))
+        {
+            ++covered[spin];
         }
         else
         {
-            return false;
+            valid[spin] = 0;
         }
     }
-    return covered == full;
+    for (int spin = 0; spin < nspin; ++spin)
+    {
+        valid[spin] &= points[spin] < full && covered[spin] == full;
+    }
+    return valid;
 }
 
 // 在一组 R 上同时计算 sum_k exp(-ikR) D(k)，不为每个 (k,R) 复制密度矩阵。

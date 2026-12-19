@@ -283,20 +283,33 @@ std::array<T, N> LRI_CV_Tools::negative(const std::array<T, N>& v_in) {
 }
 
 template <typename Tdata>
-RI::Tensor<Tdata> LRI_CV_Tools::transpose12(const RI::Tensor<Tdata>& c_in) {
-    RI::Tensor<Tdata> c_out({c_in.shape[0], c_in.shape[2], c_in.shape[1]});
-    for (size_t i0 = 0; i0 < c_in.shape[0]; ++i0)
-        for (size_t i1 = 0; i1 < c_in.shape[1]; ++i1)
-            for (size_t i2 = 0; i2 < c_in.shape[2]; ++i2)
-                c_out(i0, i2, i1) = c_in(i0, i1, i2);
+RI::Tensor<Tdata> LRI_CV_Tools::transpose12(const RI::Tensor<Tdata>& c_in, bool negate)
+{
+    const size_t rows = c_in.shape[1];
+    const size_t cols = c_in.shape[2];
+    RI::Tensor<Tdata> c_out({c_in.shape[0], cols, rows});
+    // 反向导数直接写入最终缓冲区，避免再分配三份取负后的张量。
+    for (size_t aux = 0; aux < c_in.shape[0]; ++aux)
+    {
+        const Tdata* src = c_in.ptr() + aux * rows * cols;
+        Tdata* dst = c_out.ptr() + aux * rows * cols;
+        for (size_t i = 0; i < rows; ++i)
+        {
+            for (size_t j = 0; j < cols; ++j)
+            {
+                const Tdata& value = src[i * cols + j];
+                dst[j * rows + i] = negate ? -value : value;
+            }
+        }
+    }
     return c_out;
 }
 
 template <typename T, std::size_t N>
-std::array<T, N> LRI_CV_Tools::transpose12(const std::array<T, N>& c_in) {
+std::array<T, N> LRI_CV_Tools::transpose12(const std::array<T, N>& c_in, bool negate) {
     std::array<T, N> c_out;
     for (size_t i = 0; i < N; ++i)
-        c_out[i] = transpose12(c_in[i]);
+        c_out[i] = transpose12(c_in[i], negate);
     return c_out;
 }
 
