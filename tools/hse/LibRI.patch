@@ -2373,7 +2373,7 @@
  	else if(this->cal_mode == LRI_Cal_Mode::CPU_fine_grained_lock)
 --- a/include/RI/comm/Real_Block_Reduce.h
 +++ b/include/RI/comm/Real_Block_Reduce.h
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,270 @@
 +#ifndef RI_REAL_BLOCK_REDUCE_H
 +#define RI_REAL_BLOCK_REDUCE_H
 +#define RI_REAL_BLOCK_REDUCTION
@@ -2413,6 +2413,11 @@
 +using Map = std::map<int,Row>;
 +
 +using RealMap = std::map<int,std::map<Key,Tensor<double>>>;
++
++inline bool supported(int ranks)
++{
++    return ranks == 2 || ranks == 4 || ranks == 8;
++}
 +
 +template<class T>
 +struct Block
@@ -2526,7 +2531,7 @@
 +bool reduce_blocks(MPI_Comm comm, const std::map<int,std::map<Key,Tensor<T>>>& local, Map& result, std::size_t nat,
 +            const Cell& period, const Select& keep)
 +{
-+    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
++    if (!supported(MPI_Wrapper::mpi_get_size(comm))) return false;
 +    // Bound metadata even for very sparse inputs. No variable length
 +    // collective until ranks agree on the layout.
 +    const std::size_t max_slots = 4*1024*1024;
@@ -2641,7 +2646,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,237 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -2649,12 +2654,20 @@
 +#include "Real_Block_Reduce.h"
 +#include "../global/Array_Operator.h"
 +#include "../ri/Label.h"
-+#include <set>
 +
 +namespace RI
 +{
 +namespace MPI_Wrapper
 +{
++inline bool single_node(MPI_Comm comm)
++{
++    mpi_comm local;
++    if (MPI_Comm_split_type(comm,MPI_COMM_TYPE_SHARED,0,MPI_INFO_NULL,&local()) != MPI_SUCCESS)
++        throw std::runtime_error("LibRI shared communicator failed");
++    local.flag_allocate = true;
++    return mpi_get_size(local()) == mpi_get_size(comm);
++}
++
 +inline void broadcast_geometry(double* data, int count, int root, MPI_Comm comm)
 +{
 +    if (MPI_Bcast(data,count,MPI_DOUBLE,root,comm) != MPI_SUCCESS)
@@ -2679,14 +2692,43 @@
 +    std::size_t offset;
 +};
 +
-+// Only the other rank needs the payload. Both ranks traverse identical
-+// ordered rows, including when one owner has no surviving blocks.
++// The a and a0b0/a1b1 receive predicates must cover every C and V/D
++// block, including for the complex fallback. b2 remains partitioned.
++template<class Lists>
++bool complete(const Lists& lists, int atoms, const Cell& period)
++{
++    const auto it = lists.find(Label::Aab_Aab::a01b01_a01b01);
++    if (it == lists.end() || atoms <= 0) return false;
++    const auto& layout = it->second;
++    if (layout.a01.size() != std::size_t(atoms)) return false;
++    std::vector<unsigned char> seen(atoms);
++    for (int a : layout.a01)
++        if (a < 0 || a >= atoms || seen[a]++) return false;
++    std::size_t columns = atoms;
++    for (int p : period)
++    {
++        if (p <= 0 || columns > layout.a2.size()/p) return false;
++        columns *= p;
++    }
++    for (const auto* keys : {&layout.a2,&layout.b01})
++    {
++        if (keys->size() != columns) return false;
++        seen.assign(columns,0);
++        std::size_t col = 0;
++        for (const auto& key : *keys)
++            if (!RealBlock::encode(key,period,atoms,col) || seen[col]++) return false;
++    }
++    return true;
++}
++
++// All ranks traverse identical ordered rows. Empty owners send nothing.
 +inline void transfer(MPI_Comm comm, Map& full, std::size_t capacity)
 +{
 +    const int rank = MPI_Wrapper::mpi_get_rank(comm);
 +    std::vector<double> buffer(capacity);
 +    std::vector<Piece> pieces;
-+    for (int owner = 0; owner < 2; ++owner)
++    const int ranks = MPI_Wrapper::mpi_get_size(comm);
++    for (int owner = 0; owner < ranks; ++owner)
 +    {
 +        std::size_t used = 0;
 +        const auto flush = [&]() {
@@ -2717,7 +2759,7 @@
 +        };
 +        for (auto& row : full)
 +        {
-+            if (row.first % 2 != owner) continue;
++            if (row.first % ranks != owner) continue;
 +            for (auto& entry : row.second)
 +            {
 +                auto& t = entry.second;
@@ -2746,12 +2788,13 @@
 +bool install(Exchange&, const Other&, double, Kind) { return false; }
 +
 +// Input has already passed the ABACUS prefilter for distinct images.
-+// No state is committed until both ranks accept the layout and data.
++// No state is committed until all ranks accept the layout and data.
 +template<class Exchange>
 +bool install(Exchange& exx, const Map& local, double threshold, Kind kind)
 +{
 +    const MPI_Comm comm = exx.mpi_comm;
-+    if (MPI_Wrapper::mpi_get_size(comm) != 2) return false;
++    const int ranks = MPI_Wrapper::mpi_get_size(comm);
++    if (!RealBlock::supported(ranks)) return false;
 +    const int rank = MPI_Wrapper::mpi_get_rank(comm);
 +    const std::size_t limit = 4*1024*1024;
 +    const int atoms = exx.atoms_pos.size() <= limit ? int(exx.atoms_pos.size()) : 0;
@@ -2768,23 +2811,9 @@
 +        else columns *= period[k];
 +    }
 +    if (columns*atoms > limit) valid = 0;
-+    const auto& lists = exx.lri.parallel->list_A;
-+    const auto it = lists.find(Label::Aab_Aab::a01b01_a01b01);
-+    if (it == lists.end()) valid = 0;
-+    else
-+    {
-+        // Check the original a (C) or a0b0 (V) receive predicate.
-+        const auto& rows = it->second.a01;
-+        const auto& keys = c ? it->second.a2 : it->second.b01;
-+        std::set<int> sources(rows.begin(),rows.end());
-+        std::set<Key> targets(keys.begin(),keys.end());
-+        if (sources.size() != std::size_t(atoms) || targets.size() != columns) valid = 0;
-+        for (int a : sources) if (a < 0 || a >= atoms) valid = 0;
-+        std::size_t col = 0;
-+        for (const Key& key : targets) if (!RealBlock::encode(key,period,atoms,col)) valid = 0;
-+    }
++    if (!complete(exx.lri.parallel->list_A,atoms,period)) valid = 0;
 +    for (const auto& row : local)
-+        if (row.first < 0 || row.first >= atoms || row.first % 2 != rank) valid = 0;
++        if (row.first < 0 || row.first >= atoms || row.first % ranks != rank) valid = 0;
 +    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
 +    if (!valid) return false;
 +
@@ -2811,7 +2840,7 @@
 +            std::copy_n(t.shape.begin(),ndim,shape);
 +        }
 +    #pragma omp parallel for schedule(dynamic) reduction(&:valid)
-+    for (int a = rank; a < atoms; a += 2)
++    for (int a = rank; a < atoms; a += ranks)
 +    {
 +        const auto found = local.find(a);
 +        if (found == local.end()) continue;
@@ -2836,7 +2865,7 @@
 +            if (!c && !match(aux[key.first],shape[1])) return false;
 +            const Shape_Vector sizes = c ? Shape_Vector{shape[0],shape[1],shape[2]} : Shape_Vector{shape[0],shape[1]};
 +            total += sizes.get_shape_all();
-+            if (a%2 != rank) full[a].emplace(key,Matrix(sizes));
++            if (a%ranks != rank) full[a].emplace(key,Matrix(sizes));
 +        }
 +#ifdef RI_TEST_EXX_STREAM
 +    const std::size_t capacity = 7;

@@ -50,7 +50,7 @@ bool deliver(Exchange&, const std::string&, const Selection&, Blocks&)
     return false;
 }
 
-// 只在有完整 D 副本、按中心分配的双卡路径使用。临时标签不改写其他自旋的视图。
+// 只在有完整 D 副本、按中心分配的多卡路径使用。临时标签不改写其他自旋的视图。
 inline bool deliver(RI::Exx<int,int,3,Scalar>& exx, const std::string& suffix,
                     const Selection& required, Map& output)
 {
@@ -58,10 +58,9 @@ inline bool deliver(RI::Exx<int,int,3,Scalar>& exx, const std::string& suffix,
     using Cell = RI::RealBlock::Cell;
     auto& lri = exx.lri;
     const std::string key = "Ds_" + suffix;
-    if (!lri.data_pool.at(key).split_centres || lri.cal_mode != RI::LRI_Cal_Mode::GPU
-        || exx.flag_finish.Ds_delta || RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm) != 2)
-        return false;
-    const bool supported = typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<int,RI::RealBlock::Key>)
+    if (!RI::RealBlock::supported(RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm))) return false;
+    const bool supported = lri.data_pool.at(key).split_centres && lri.cal_mode == RI::LRI_Cal_Mode::GPU
+        && !exx.flag_finish.Ds_delta && typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<int,RI::RealBlock::Key>)
         && typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<int,int,3,Scalar>);
     if (!RI::GPU_Data::agree_exx(supported,true,exx.mpi_comm)) return false;
 
