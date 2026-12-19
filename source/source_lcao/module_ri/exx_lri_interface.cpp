@@ -130,7 +130,7 @@ void Exx_LRI_Interface<T, Tdata>::cal_exx_fixed_density(
 }
 
 template <typename T, typename Tdata>
-bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
+bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bool want_stress)
 {
 #ifdef RI_GPU_SPARSE_EXX_H
     if (!this->flag_finish.init || !this->flag_finish.ions || !this->flag_finish.elec)
@@ -144,17 +144,34 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
     }
     RI::Exx<int, int, 3, Tdata>& exchange = this->exx_ptr->get();
     const bool distributed = RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) > 1;
-    if (exchange.lri.cal_mode != RI::LRI_Cal_Mode::GPU || exchange.flag_save_result.dHs ||
-        exchange.flag_save_result.dHRs || !exchange.flag_finish.dCs || !exchange.flag_finish.dVs ||
-        !exchange.flag_finish.dCRs || !exchange.flag_finish.dVRs ||
-        typeid(*exchange.lri.filter_atom) != typeid(RI::Filter_Atom<TA, TAC>) ||
-        typeid(*exchange.lri.parallel) != typeid(RI::Parallel_LRI_Equally<int, int, 3, Tdata>))
+    // 所有进程先核对需要的导数包，避免一端缺键时另一端已进入集合调用。
+    const auto& pool = exchange.lri.data_pool;
+    const auto ready_pack = [&](const std::string& key)
     {
-        return false;
+        const auto it = pool.find(key);
+        return it != pool.end() && (!distributed || it->second.local_derivative);
+    };
+    int ready = exchange.lri.cal_mode == RI::LRI_Cal_Mode::GPU && !exchange.flag_save_result.dHs &&
+                exchange.flag_finish.dCs && exchange.flag_finish.dVs &&
+                typeid(*exchange.lri.filter_atom) == typeid(RI::Filter_Atom<TA, TAC>) &&
+                typeid(*exchange.lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA, int, 3, Tdata>);
+    if (want_stress)
+    {
+        ready &= !exchange.flag_save_result.dHRs && exchange.flag_finish.dCRs && exchange.flag_finish.dVRs;
     }
-    // 在写结果前确认每个通道的筛选密度和完整密度都在。
-    int ready = !distributed || (exchange.lri.data_pool.at("dCs_0_").local_derivative &&
-                                 exchange.lri.data_pool.at("dCRs_0_0_").local_derivative);
+    for (int a = 0; a < 3; ++a)
+    {
+        const std::string axis = std::to_string(a) + "_";
+        ready &= ready_pack("dCs_" + axis) && ready_pack("dVs_" + axis);
+        if (want_stress)
+        {
+            for (int b = 0; b < 3; ++b)
+            {
+                const std::string pair = axis + std::to_string(b) + "_";
+                ready &= ready_pack("dCRs_" + pair) && ready_pack("dVRs_" + pair);
+            }
+        }
+    }
     for (size_t spin = 0; spin < channels; ++spin)
     {
         const std::string key = "Ds_" + std::to_string(spin);
@@ -170,15 +187,18 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
     }
     ModuleBase::timer::start("Exx_LRI_Interface", "try_exx_force_stress");
     this->get_force().create(ucell.nat, 3);
-    this->get_stress().create(3, 3);
+    if (want_stress)
+    {
+        this->get_stress().create(3, 3);
+    }
     for (size_t spin = 0; spin < channels; ++spin)
     {
         if (channels == 2 && RI::MPI_Wrapper::mpi_get_rank(exchange.mpi_comm) == 0)
         {
-            std::cout << " EXX Force/Stress spin " << spin + 1 << "/2" << std::endl;
+            std::cout << (want_stress ? " EXX Force/Stress spin " : " EXX Force spin ") << spin + 1 << "/2" << std::endl;
         }
         const std::array<std::string, 5> names = {"", "", std::to_string(spin), "", ""};
-        RI::GPU_Data::ExxGradient<int, int, 3, Tdata>{exchange, names, true}.evaluate(true, true);
+        RI::GPU_Data::ExxGradient<int, int, 3, Tdata>{exchange, names, want_stress}.evaluate(true, want_stress);
         // 下一次 evaluate 会清空 LibRI 的结果，先累加本通道的贡献。
         for (int a = 0; a < 3; ++a)
         {
@@ -186,6 +206,7 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
             {
                 this->get_force()(item.first, a) += std::real(item.second);
             }
+            if (!want_stress) continue;
             for (int b = 0; b < 3; ++b)
             {
                 this->get_stress()(a, b) += std::real(exchange.stress(a, b));
@@ -194,14 +215,20 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell)
     }
     const double degeneracy = channels == 1 ? 2.0 : 1.0;
     this->get_force() *= -2.0 * degeneracy;
-    this->get_stress() *= 2.0 * degeneracy / ucell.omega * ucell.lat0;
     if (distributed)
     {
         RI::MPI_Wrapper::mpi_allreduce(this->get_force().c, 3 * ucell.nat, MPI_SUM, exchange.mpi_comm);
-        RI::MPI_Wrapper::mpi_allreduce(this->get_stress().c, 9, MPI_SUM, exchange.mpi_comm);
+    }
+    if (want_stress)
+    {
+        this->get_stress() *= 2.0 * degeneracy / ucell.omega * ucell.lat0;
+        if (distributed)
+        {
+            RI::MPI_Wrapper::mpi_allreduce(this->get_stress().c, 9, MPI_SUM, exchange.mpi_comm);
+        }
     }
     this->flag_finish.force = true;
-    this->flag_finish.stress = true;
+    this->flag_finish.stress = want_stress;
     ModuleBase::timer::end("Exx_LRI_Interface", "try_exx_force_stress");
     return true;
 #else

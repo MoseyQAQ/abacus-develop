@@ -1888,7 +1888,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,333 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -2149,7 +2149,10 @@
 +            if (v_support.count(row.first)) v_steps += 1 + force;
 +        }
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
-+        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
++        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1)
++        {
++            label = force && stress ? "Force/Stress (rank 0)" : (force ? "Force (rank 0)" : "Stress (rank 0)");
++        }
 +        ExxProgress progress(label, c_passes * c_support.size() + v_steps,
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
@@ -2203,7 +2206,7 @@
 +                              geometry_blocks(cp,c) && geometry_blocks(vp,v);
 +            if (agree_exx(real,cp.split_centres,exx.mpi_comm))
 +            {
-+                const bool reuse = forces && strains &&
++                const bool reuse = forces &&
 +                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
 +#ifdef RI_TEST_EXX_STREAM
 +                used_gradient_pair() = reuse;

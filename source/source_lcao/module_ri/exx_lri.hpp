@@ -495,7 +495,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     if (RI::RealBlock::supported(ranks) && RI::MPI_Wrapper::single_node(this->mpi_comm))
     {
         int full = unique_c && unique_v && !this->info.unfold_hybrid_images &&
-                   collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+                   collinear && inp.symmetry == "0" && inp.cal_force &&
                    inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
                    std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
                    typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>) &&

@@ -169,6 +169,7 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell &ucell, const int istep, const
 {
     ModuleBase::TITLE("ESolver_KS_LCAO", "before_scf");
     ModuleBase::timer::start("ESolver_KS_LCAO", "before_scf");
+    this->have_force = false;
 
     //! 1) call before_scf() of ESolver_KS.
     // The base preparation uses this index only for initial charge output.
