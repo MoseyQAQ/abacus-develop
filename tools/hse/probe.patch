@@ -318,11 +318,11 @@
              buffer.clear();
          };
 @@ -363,7 +374,9 @@
-     // Free pooled pages at the orientation boundary, after the old input
-     // and its row buffers have gone out of scope.
+     // With V resident, C and Ct request identical sizes from the default
+     // pool. Preserve reusable pages unless the device is under pressure.
      GPU_Backend::sync(queue);
 +    HseProbe::Scope poolProbe("stage.pool");
-     ExxTiles::trim_pool();
+     if (!interaction || ExxTiles::available_memory() < (3ul << 30)) ExxTiles::trim_pool(0);
 +    poolProbe.next("stage");
  #endif
      TensorBuffer<T> data(queue,nullptr,nullptr,interaction);
@@ -437,7 +437,7 @@
      with_orientations<Real>(queue, c, ct, v, {&v, &d},
          [&](const Buffer& data) {
              Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-@@ -1444,26 +1491,54 @@
+@@ -1444,19 +1491,27 @@
              if (cp.resident) sum.ready(true);
              first.sum = &sum;
  #endif
@@ -464,6 +464,16 @@
 +            HseProbe::Scope lastProbe("diag2");
              Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
          },cp.resident.get(),vp.resident.get());
+ #ifdef __CUDA
+@@ -1464,15 +1519,36 @@
+     // 1 GiB remains, keep only the pool capacity for the next panel sum.
+     if (cp.resident && ExxTiles::available_memory() < (1ul << 30))
+     {
++        HseProbe::Scope trim("stage.pool");
+         GPU_Backend::sync(queue);
+         ExxTiles::trim_pool(1536ul << 20);
+     }
+ #endif
 +    if (compare_cross)
 +    {
 +        HseProbe::Scope check("probe.symmetry");
@@ -846,7 +856,7 @@
          progress.finish();
      }
  };
-@@ -306,8 +323,14 @@
+@@ -312,8 +329,14 @@
                                geometry_blocks(cp,c) && geometry_blocks(vp,v);
              if (agree_exx(real,cp.split_centres,exx.mpi_comm))
              {

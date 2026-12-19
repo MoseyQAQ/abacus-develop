@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1519 @@
+@@ -0,0 +1,1528 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -272,7 +272,7 @@
 +        blocks->device = ordinal;
 +        blocks->bytes = bytes();
 +        if (!count) return blocks;
-+        if (ExxTiles::available_memory() < bytes()) ExxTiles::trim_pool();
++        if (ExxTiles::available_memory() < bytes()) ExxTiles::trim_pool(0);
 +        const cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&blocks->base),bytes());
 +        if (status == cudaErrorMemoryAllocation)
 +        {
@@ -474,10 +474,10 @@
 +        }
 +    }
 +#ifdef __CUDA
-+    // Free pooled pages at the orientation boundary, after the old input
-+    // and its row buffers have gone out of scope.
++    // With V resident, C and Ct request identical sizes from the default
++    // pool. Preserve reusable pages unless the device is under pressure.
 +    GPU_Backend::sync(queue);
-+    ExxTiles::trim_pool();
++    if (!interaction || ExxTiles::available_memory() < (3ul << 30)) ExxTiles::trim_pool(0);
 +#endif
 +    TensorBuffer<T> data(queue,nullptr,nullptr,interaction);
 +    data.append(ct);
@@ -1573,6 +1573,15 @@
 +        [&](const Buffer& data) {
 +            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
 +        },cp.resident.get(),vp.resident.get());
++#ifdef __CUDA
++    // Full residency eliminates the orientation boundary. If less than
++    // 1 GiB remains, keep only the pool capacity for the next panel sum.
++    if (cp.resident && ExxTiles::available_memory() < (1ul << 30))
++    {
++        GPU_Backend::sync(queue);
++        ExxTiles::trim_pool(1536ul << 20);
++    }
++#endif
 +    if (real_result)
 +    {
 +        *real_result = std::move(h);
@@ -1856,7 +1865,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,330 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -2153,8 +2162,14 @@
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
 +        // The gradient uses complete V, and has a larger workspace peak.
-+        cp.resident.reset();
-+        vp.resident.reset();
++#ifdef __CUDA
++        if (cp.resident || vp.resident)
++        {
++            cp.resident.reset();
++            vp.resident.reset();
++            ExxTiles::trim_pool(0);
++        }
++#endif
 +        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
 +        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
 +        if (!std::is_same<T,Real>::value)

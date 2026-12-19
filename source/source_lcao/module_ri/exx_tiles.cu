@@ -77,7 +77,7 @@ std::size_t workspace_memory()
     return free;
 }
 
-void trim_pool()
+void trim_pool(std::size_t retain_bytes)
 {
 #if CUDART_VERSION >= 11020
     int device = 0;
@@ -87,7 +87,7 @@ void trim_pool()
         cudaDeviceGetMemPool(&active, device) == cudaSuccess &&
         cudaDeviceGetDefaultMemPool(&standard, device) == cudaSuccess && active == standard)
     {
-        const cudaError_t status = cudaMemPoolTrimTo(active, 0);
+        const cudaError_t status = cudaMemPoolTrimTo(active, retain_bytes);
         if (status != cudaSuccess)
         {
             throw std::runtime_error(cudaGetErrorString(status));
