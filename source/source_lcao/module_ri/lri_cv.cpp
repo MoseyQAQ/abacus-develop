@@ -519,7 +519,7 @@ LRI_CV<Tdata>::DPcal_C_dC(
             RI::Tensor<Tdata> other_C;
             if (reverse || flags.at("writable_Cws"))
             {
-                other_C = LRI_CV_Tools::transpose12(C[1]);
+                other_C = LRI_CV_Tools::transpose12(C[1], /*negate=*/false);
             }
             const auto& requested_C = reverse ? other_C : C[0];
             if(flags.at("writable_Cws"))

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef ABACUS_LCAO_REAL_EXCHANGE_H
+#define ABACUS_LCAO_REAL_EXCHANGE_H
 
 #include <RI/physics/Exx.h>
 
@@ -83,3 +84,5 @@ inline bool deliver(RI::Exx<int,int,3,Scalar>& exx, const std::string& suffix,
 }
 } // namespace exx_real
 #endif
+
+#endif // ABACUS_LCAO_REAL_EXCHANGE_H

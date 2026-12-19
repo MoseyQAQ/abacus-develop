@@ -3,6 +3,7 @@
 #include "diag_sk_cut.h"
 
 #include "source_base/matrix_block.h"
+#include "source_base/parallel_reduce.h"
 
 #ifdef __MPI
 #include "source_base/module_external/scalapack_connector.h"
@@ -380,7 +381,7 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
                                            nrow, this->ParaV->para_2d().desc(), active_ranks);
         }
         // 任一进程未命中时两边一起重收，不能只在一侧跳过集合通信。
-        MPI_Allreduce(MPI_IN_PLACE, &mode, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        Parallel_Reduce::reduce_min(mode);
     }
     const bool cached = mode != Cache::disabled;
     if (!cached && overlap_cache_) overlap_cache_->clear();

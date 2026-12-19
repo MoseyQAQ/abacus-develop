@@ -1179,7 +1179,7 @@ void check_reverse_integrals()
     Tensor v({3,4});
     for (size_t i = 0; i < c.data->size(); ++i) c.ptr()[i] = Scalar(i+1, i+2);
     for (size_t i = 0; i < v.data->size(); ++i) v.ptr()[i] = Scalar(i+3, i+4);
-    const auto cr = LRI_CV_Tools::transpose12(c);
+    const Tensor cr = LRI_CV_Tools::transpose12(c, /*negate=*/false);
     const auto vr = LRI_CV_Tools::transform_Rm(v);
     const std::array<Tensor,3> dc{c, -c, c};
     const std::array<Tensor,3> dv{v, v, -v};

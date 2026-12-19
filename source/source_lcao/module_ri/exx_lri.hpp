@@ -491,8 +491,9 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
     // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
     auto& lri = this->exx_lri.lri;
+    const bool collinear = inp.nspin == 1 || inp.nspin == 2;
     if (ranks == 2 && unique_c && unique_v && !this->info.unfold_hybrid_images &&
-        (inp.nspin == 1 || inp.nspin == 2) && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+        collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
         inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
         std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
         typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))

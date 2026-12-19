@@ -1,4 +1,5 @@
-#pragma once
+#ifndef ABACUS_HSOLVER_OVERLAP_CACHE_H
+#define ABACUS_HSOLVER_OVERLAP_CACHE_H
 
 #include <array>
 #include <cstddef>
@@ -76,3 +77,5 @@ class OverlapCache
     std::vector<std::vector<T>> matrices_;
 };
 } // namespace hsolver
+
+#endif // ABACUS_HSOLVER_OVERLAP_CACHE_H

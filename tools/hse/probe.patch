@@ -858,12 +858,13 @@
  #endif
 --- a/abacus/source/source_lcao/module_ri/real_exchange.h
 +++ b/abacus/source/source_lcao/module_ri/real_exchange.h
-@@ -1,3 +1,4 @@
- #pragma once
+@@ -1,4 +1,5 @@
+ #ifndef ABACUS_LCAO_REAL_EXCHANGE_H
+ #define ABACUS_LCAO_REAL_EXCHANGE_H
 +#include "source_base/hse_probe.h"
  
  #include <RI/physics/Exx.h>
-@@ -75,8 +76,13 @@
+@@ -76,8 +77,13 @@
              return false;
      }
 +    HseProbe::Scope stage("energy");
