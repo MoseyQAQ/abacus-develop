@@ -629,7 +629,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                     Cs_dCs = this->exx_objs[settings_list.first].cv.cal_Cs_dCs(
                         ucell,
                         list_As_Cs.first, list_As_Cs.second[0],
-                        { {"cal_dC",cal_dCV},
+                        { {"cal_dC",cal_dCV}, {"local_Cws",split_centres},
                         {"writable_Cws",true}, {"writable_dCws",true}, {"writable_Vws",false}, {"writable_dVws",false}}, counter);
             std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> &Cs_temp = std::get<0>(Cs_dCs);
             Cs = Cs.empty() ? Cs_temp : LRI_CV_Tools::add(Cs, Cs_temp);
