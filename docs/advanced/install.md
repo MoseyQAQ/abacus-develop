@@ -100,6 +100,14 @@ The latter requires GPU RI to be compiled in. GPU contractions support
 `symmetry 1`, including real-space EXX reduction with
 `exx_symmetry_realspace 1`.
 
+The `hse` branch also provides a single-node HSE build in
+`tools/hse/build.sbatch`. Its default build applies `tools/hse/LibRI.patch`
+to the pinned LibRI source in a temporary directory. For the optimized
+centre distribution on 2, 4 or 8 GPUs, use one MPI rank per GPU and
+`symmetry 0` in a collinear SCF calculation with both forces and stress
+enabled. See `tools/hse/README.md` for the remaining eligibility checks,
+rank binding and numerical changes relative to earlier builds.
+
 The selector applies to the LCAO Kohn-Sham exchange engine. LR and RDMFT exchange
 engines retain CPU contractions, including when LR reuses Kohn-Sham exchange
 geometry.
