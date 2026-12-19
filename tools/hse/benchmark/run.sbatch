@@ -8,6 +8,7 @@
 #SBATCH --qos=rush-1o2gpu
 
 set -eo pipefail
+[[ $SLURM_NTASKS =~ ^(1|2|4|8)$ && $SLURM_NTASKS == "$SLURM_GPUS_ON_NODE" ]] || exit 2
 export PATH=/usr/bin:/bin LD_LIBRARY_PATH='' LD_PRELOAD=''
 source /etc/profile.d/lmod.sh
 module purge
@@ -27,7 +28,8 @@ nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used --format=csv
 nvidia-smi --query-compute-apps=timestamp,gpu_uuid,pid,process_name,used_memory --format=csv -lms 100 > memory.csv &
 monitor=$!
 status=0
-mpirun -np 1 --map-by "$MAP_OPT" --bind-to core /usr/bin/time -f 'wall_s=%e max_rss_kb=%M exitcode=%x' "$exe" > abacus.log 2>&1 || status=$?
+/usr/bin/time -f 'wall_s=%e max_rss_kb=%M exitcode=%x' mpirun -np "$SLURM_NTASKS" \
+    -x CUDA_VISIBLE_DEVICES --map-by "$MAP_OPT" --bind-to core --report-bindings "$exe" > abacus.log 2>&1 || status=$?
 kill "$monitor" || true
 wait "$monitor" || true
 tail -15 abacus.log
