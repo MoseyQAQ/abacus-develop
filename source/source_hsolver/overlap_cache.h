@@ -15,6 +15,11 @@ class OverlapCache
   public:
     enum Mode { disabled, fill, reuse };
 
+    static bool supported(std::size_t count)
+    {
+        return count == 2 || count == 4 || count == 8;
+    }
+
     void clear()
     {
         complete_ = false;
@@ -26,7 +31,7 @@ class OverlapCache
     Mode prepare(const Coordinates& k, const std::vector<int>& spin, int nks, int nspin,
                  int order, const int* desc, const std::vector<int>& ranks)
     {
-        if (ranks.size() != 2 || (nspin != 1 && nspin != 2) || nks <= 0 || nks % nspin
+        if (!supported(ranks.size()) || (nspin != 1 && nspin != 2) || nks <= 0 || nks % nspin
             || k.size() < nks || spin.size() < nks || order <= 0)
         {
             clear();
@@ -35,7 +40,8 @@ class OverlapCache
         const int count = nks / nspin;
         // 更大的基组或稠密 k 网格仍按原路径逐次收集，限制每进程额外内存。
         const std::size_t limit = (std::size_t(1) << 30) / sizeof(T);
-        if (std::size_t(order) * order > limit / ((count + 1) / 2))
+        const std::size_t max_local = 1 + (count - 1) / ranks.size();
+        if (std::size_t(order) * order > limit / max_local)
         {
             clear();
             return disabled;

@@ -972,7 +972,7 @@ void check_local_exchange()
     }
 }
 
-void check_overlap_cache()
+void check_overlap_cache(int count)
 {
     using Cache = hsolver::OverlapCache<Scalar>;
     Cache cache;
@@ -980,12 +980,18 @@ void check_overlap_cache()
     std::vector<Point> k{{0,0,0},{0.1,0,0},{0.2,0,0}};
     k.insert(k.end(), {{0,0,0},{0.1,0,0},{0.2,0,0}});
     std::vector<int> spins{0,0,0,1,1,1};
-    std::vector<int> ranks{0,1};
+    std::vector<int> ranks;
+    for (int i = 0; i < count; ++i) ranks.push_back(i);
     int desc[9] = {};
     auto expect = [&](Cache::Mode mode) {
         if (cache.prepare(k, spins, 6, 2, 2, desc, ranks) != mode)
             throw std::runtime_error("Unexpected overlap cache decision");
     };
+    // 3 个 k 点，2 进程最多各存两个，4/8 进程最多各存一个。
+    const auto large = cache.prepare(k, spins, 6, 2, 8192, desc, ranks);
+    if (large != (count == 2 ? Cache::disabled : Cache::fill)
+        || cache.prepare(k, spins, 6, 2, 8193, desc, ranks) != Cache::disabled)
+        throw std::runtime_error("Wrong per-rank S limit");
     expect(Cache::fill);
     std::vector<Scalar> work(4, Scalar(1,2));
     cache.save(0,work);
@@ -1214,7 +1220,7 @@ int main(int argc, char **argv)
         check_local_exchange();
         check_time_reversal();
         check_spin_mesh();
-        check_overlap_cache();
+        for (int count : {2,4,8}) check_overlap_cache(count);
         check_tiles(1);
         check_tiles(2);
         check_transform(17, 131, 11);
