@@ -1,5 +1,6 @@
 #include "pw_basis.h"
 
+#include <cmath>
 #include <utility>
 #include "source_base/mymath.h"
 #include "source_base/timer.h"
@@ -222,7 +223,6 @@ void PW_Basis::collect_uniqgg()
     
     int *sortindex = new int [this->npw];//Reconstruct the mapping of the plane wave index ig according to the energy size of the plane waves
     double *tmpgg = new double [this->npw];//Ranking the plane waves by energy size while ensuring that the same energy is preserved for each wave to correspond
-    double *tmpgg2 = new double [this->npw];//ranking the plane waves by energy size and removing the duplicates
     ModuleBase::Vector3<double> f;
     for(int ig = 0 ; ig < this-> npw ; ++ig)
     {
@@ -247,11 +247,21 @@ void PW_Basis::collect_uniqgg()
         f.x = ix;
         f.y = iy;
         f.z = iz;
-        tmpgg[ig] = f * (this->GGT * f);
-        if(tmpgg[ig] < 1e-8)
+        const double norm2 = f * (this->GGT * f);
+        if (norm2 < 1e-8)
         {
             this->ig_gge0 = ig;
         }
+        // A local shell average changes when FFT sticks move between ranks.
+        // Round each norm independently to 43 significant bits (relative error <= 2^-43)
+        // so roundoff in symmetry-equivalent norms does not inflate radial tables.
+        const int bits = 43;
+        int exponent = 0;
+        const double fraction = std::frexp(norm2, &exponent);
+        const double scaled = std::ldexp(fraction, bits);
+        const double rounded = std::round(scaled);
+        const int shift = exponent - bits;
+        tmpgg[ig] = std::ldexp(rounded, shift);
     }
 
     ModuleBase::GlobalFunc::ZEROS(sortindex, this->npw);
@@ -260,36 +270,23 @@ void PW_Basis::collect_uniqgg()
 
     int igg = 0;
     this->ig2igg[sortindex[0]] = 0;
-    tmpgg2[0] = tmpgg[0];
-    double avg_gg = tmpgg2[igg];//For waves with similar energy,take the average
-    int avg_n = 1;//The number of waves required to take the average
     for (int ig = 1; ig < this->npw; ++ig)
     {
-        if (std::abs(tmpgg[ig] - tmpgg2[igg]) > 1.0e-8)
+        if (tmpgg[ig] != tmpgg[igg])
         {
-            tmpgg2[igg] = avg_gg / double(avg_n);
             ++igg;
-            tmpgg2[igg] = tmpgg[ig];
-            avg_gg = tmpgg2[igg];
-            avg_n = 1;   
-        }
-        else
-        {
-            avg_n++;
-            avg_gg += tmpgg[ig];
+            tmpgg[igg] = tmpgg[ig];
         }
         this->ig2igg[sortindex[ig]] = igg;
     }
-    tmpgg2[igg] = avg_gg / double(avg_n);
     this->ngg = igg + 1;
     delete[] this->gg_uniq; this->gg_uniq = new double [this->ngg];
     for(int igg = 0 ; igg < this->ngg ; ++igg)
     {
-            gg_uniq[igg] = tmpgg2[igg];
+        gg_uniq[igg] = tmpgg[igg];
     }
     delete[] sortindex;
     delete[] tmpgg;
-    delete[] tmpgg2;
 }
 
 void PW_Basis::getfftixy2is(int * fftixy2is) const
