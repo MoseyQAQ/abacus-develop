@@ -492,15 +492,15 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
     auto& lri = this->exx_lri.lri;
     const bool collinear = inp.nspin == 1 || inp.nspin == 2;
-    if (ranks == 2 && unique_c && unique_v && !this->info.unfold_hybrid_images &&
-        collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
-        inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
-        std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
-        typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>))
+    if (RI::RealBlock::supported(ranks) && RI::MPI_Wrapper::single_node(this->mpi_comm))
     {
-        const auto& layout = lri.parallel->list_A.at(RI::Label::Aab_Aab::a01b01_a01b01);
-        const std::size_t images = atoms.size() * period[0] * period[1] * period[2];
-        int full = layout.a01.size() == atoms.size() && layout.a2.size() == images && layout.b01.size() == images;
+        int full = unique_c && unique_v && !this->info.unfold_hybrid_images &&
+                   collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
+                   inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
+                   std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
+                   typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>) &&
+                   typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<TA,TAC>) &&
+                   RI::GeometryRows::complete(lri.parallel->list_A,ucell.nat,period);
         RI::MPI_Wrapper::mpi_allreduce(full, MPI_MIN, this->mpi_comm);
         split_centres = full != 0;
     }
@@ -523,9 +523,9 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     const auto list_As_Vs = distribute(period_Vs);
     const auto list_As_Cs = distribute(period_Cs);
     const bool is_root = GlobalV::MY_RANK == 0;
-    if (is_root && ranks == 2 && inp.nspin == 2)
+    if (is_root && multi)
     {
-        std::cout << " EXX nspin=2 split_centres=" << split_centres
+        std::cout << " EXX nspin=" << inp.nspin << " split_centres=" << split_centres << " ranks=" << ranks
                   << " unique_c=" << unique_c << " unique_v=" << unique_v << std::endl;
     }
     std::size_t tasks = 2 * (1 + (cal_dCV ? 3 : 0) + (calculate_stress ? 9 : 0));
@@ -629,7 +629,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                     Cs_dCs = this->exx_objs[settings_list.first].cv.cal_Cs_dCs(
                         ucell,
                         list_As_Cs.first, list_As_Cs.second[0],
-                        { {"cal_dC",cal_dCV},
+                        { {"cal_dC",cal_dCV}, {"local_Cws",split_centres},
                         {"writable_Cws",true}, {"writable_dCws",true}, {"writable_Vws",false}, {"writable_dVws",false}}, counter);
             std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> &Cs_temp = std::get<0>(Cs_dCs);
             Cs = Cs.empty() ? Cs_temp : LRI_CV_Tools::add(Cs, Cs_temp);

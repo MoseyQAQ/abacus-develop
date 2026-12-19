@@ -84,11 +84,12 @@ if [[ "$variant" == check ]]; then
         -L/opt/devtools/nvidia/cuda-12.9.1/targets/x86_64-linux/lib -lcublas -lcudart -Ldeps/lib -lddla \
         -L/opt/devtools/saiblas/2603-gnu-avx512/lib -lopenblas -o test_exx
     ./test_exx
-    if [[ $SLURM_NTASKS == 2 && $SLURM_GPUS_ON_NODE == 2 ]]; then
+    if [[ $SLURM_NTASKS != 1 ]]; then
+        [[ $SLURM_NTASKS =~ ^(2|4|8)$ && $SLURM_GPUS_ON_NODE == "$SLURM_NTASKS" ]] || exit 2
         source /opt/sai/runtime/mps_mapping.d/${SLURM_JOB_PARTITION}.bash
-        export SLURM_EXPORT_ENV=ALL
+        export SLURM_EXPORT_ENV=ALL OMP_NUM_THREADS=1
         export OMPI_MCA_plm_slurm_args=--external-launcher PRTE_MCA_plm_slurm_args=--external-launcher
-        mpirun -np 2 -x CUDA_VISIBLE_DEVICES --map-by "$MAP_OPT" --bind-to core ./test_exx
+        mpirun -np "$SLURM_NTASKS" -x CUDA_VISIBLE_DEVICES --map-by "$MAP_OPT" --bind-to core ./test_exx
     fi
     exit
 fi

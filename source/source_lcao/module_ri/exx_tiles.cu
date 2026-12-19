@@ -1,6 +1,7 @@
 #include "exx_tiles.h"
 
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <stdexcept>
 
 namespace RI
@@ -54,7 +55,29 @@ std::size_t available_memory()
     return available;
 }
 
-void trim_pool()
+// 默认池中已保留但当前未使用的页可供 DDLA 工作区复用。
+std::size_t workspace_memory()
+{
+    const std::size_t free = available_memory();
+#if CUDART_VERSION >= 11020
+    int device = 0;
+    cudaMemPool_t active = nullptr;
+    cudaMemPool_t standard = nullptr;
+    std::uint64_t reserved = 0;
+    std::uint64_t used = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetMemPool(&active, device) == cudaSuccess &&
+        cudaDeviceGetDefaultMemPool(&standard, device) == cudaSuccess && active == standard &&
+        cudaMemPoolGetAttribute(active, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+        cudaMemPoolGetAttribute(active, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && reserved > used)
+    {
+        return free + reserved - used;
+    }
+#endif
+    return free;
+}
+
+void trim_pool(std::size_t retain_bytes)
 {
 #if CUDART_VERSION >= 11020
     int device = 0;
@@ -64,7 +87,7 @@ void trim_pool()
         cudaDeviceGetMemPool(&active, device) == cudaSuccess &&
         cudaDeviceGetDefaultMemPool(&standard, device) == cudaSuccess && active == standard)
     {
-        const cudaError_t status = cudaMemPoolTrimTo(active, 0);
+        const cudaError_t status = cudaMemPoolTrimTo(active, retain_bytes);
         if (status != cudaSuccess)
         {
             throw std::runtime_error(cudaGetErrorString(status));

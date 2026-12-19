@@ -225,7 +225,15 @@ double require_same_blocks(const Map& expected, const Map& actual, double tolera
             for (std::size_t n = 0; n < t.data->size(); ++n)
             {
                 const double delta = std::abs(item.second.ptr()[n]-t.ptr()[n]);
-                if (!(delta <= tolerance)) throw std::runtime_error("Block value changed");
+                if (!(delta <= tolerance))
+                {
+                    const auto& key = item.first;
+                    std::cerr << "rank=" << RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD)
+                              << " block=" << row.first << "," << key.first
+                              << " cell=" << key.second[0] << "," << key.second[1] << "," << key.second[2]
+                              << " index=" << n << " delta=" << delta << " tolerance=" << tolerance << std::endl;
+                    throw std::runtime_error("Block value changed");
+                }
                 max_error = std::max(max_error,delta);
             }
         }
@@ -268,13 +276,14 @@ void check_local_density()
 
 void check_density(Exchange& exx, int rank, const Map& density, bool real_density)
 {
-    // 两进程持有相同的键，轨道互补。再用同一块的两个非零值检查求和。
+    // 各进程持有相同的键，轨道互补。再用同一元素上的多个非零贡献检查求和。
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(exx.mpi_comm);
     Map local;
     for (const auto& row : density)
         for (const auto& item : row.second)
         {
             Tensor t(item.second.shape);
-            for (std::size_t i = rank; i < t.data->size(); i += 2) t.ptr()[i] = item.second.ptr()[i];
+            for (std::size_t i = rank; i < t.data->size(); i += ranks) t.ptr()[i] = item.second.ptr()[i];
             local[row.first][item.first] = std::move(t);
         }
     const std::vector<RI::Label::ab> labels{RI::Label::ab::a1b1, RI::Label::ab::a1b2,
@@ -296,7 +305,7 @@ void check_density(Exchange& exx, int rank, const Map& density, bool real_densit
     const Tensor saved = first.copy();
     const auto address = [&]() { return exx.post_2D.saves.at("Ds_").begin()->second.begin()->second.ptr(); };
     const Scalar* storage = address();
-    first.ptr()[0] = 0.006;
+    first.ptr()[0] = 1.0/128;
     verify();
     if (storage != address()) throw std::runtime_error("Density storage was rebuilt");
     const auto all = [](int, const Exchange::TAC&) { return true; };
@@ -313,22 +322,23 @@ void check_density(Exchange& exx, int rank, const Map& density, bool real_densit
     require_same_blocks(density,exx.post_2D.saves.at("Ds_"));
 }
 
-void check_hamiltonian(int rank)
+void check_hamiltonian(int rank, int ranks)
 {
     // 同键贡献恰好抵消、仅对端有值、要求的键缺失，以及输出布局改变。
     Map local;
     Map output;
     const Exchange::TAC common{1,{0,0,0}};
     local[0][common] = Tensor({2,3});
-    local[0][common].ptr()[0] = rank == 0 ? -0.5 : 0.5;
-    Tensor& unique = local[rank][{0,{rank,0,0}}];
+    local[0][common].ptr()[0] = rank == 0 ? -0.5*(ranks-1) : 0.5;
+    Tensor& unique = local[rank][{0,{1,0,0}}];
     unique = Tensor({std::size_t(rank+2),2});
     unique.ptr()[1] = rank + 1;
-    const std::set<int> all{0,1};
+    std::set<int> all;
+    for (int i = 0; i < ranks; ++i) all.insert(i);
     const Exchange::TC period{3,1,1};
     const auto verify = [&](const std::set<int>& rows, const std::set<int>& cols, bool fast) {
         const Map reference = RI::Communicate_Tensors_Map_Judge::comm_map2_first(MPI_COMM_WORLD,local,rows,cols);
-        const bool used = RI::RealBlock::distribute(MPI_COMM_WORLD,local,output,2,period,std::make_tuple(rows,cols));
+        const bool used = RI::RealBlock::distribute(MPI_COMM_WORLD,local,output,ranks,period,std::make_tuple(rows,cols));
         if (used != fast) throw std::runtime_error("Unexpected H distribution path");
         if (used)
         {
@@ -337,14 +347,14 @@ void check_hamiltonian(int rank)
             if (!RI::GPU_Data::unpack_real(local,real))
                 throw std::runtime_error("Cannot unpack real H");
             Map reduced;
-            if (!RI::RealBlock::distribute(MPI_COMM_WORLD,real,reduced,2,period,std::make_tuple(rows,cols)))
+            if (!RI::RealBlock::distribute(MPI_COMM_WORLD,real,reduced,ranks,period,std::make_tuple(rows,cols)))
                 throw std::runtime_error("Real H reduction rejected");
             require_same_blocks(reference,reduced);
         }
     };
     verify(all,all,true);
     if (output.at(0).at(common).ptr()[0] != Scalar(0)) throw std::runtime_error("Nonzero cancelled H");
-    verify({1-rank},all,true);
+    verify({(rank+1)%ranks},all,true);
     verify(all,{rank},true);
     local.erase(rank);
     verify(all,all,true);
@@ -356,26 +366,147 @@ void check_hamiltonian(int rank)
     verify(all,all,false);
 }
 
+template<class Pack>
+void check_views(const Map& expected, const Pack& pack, bool shared, bool coefficients)
+{
+    if (bool(pack.geometry_window) != shared) throw std::runtime_error("Wrong geometry storage");
+    if (shared)
+    {
+        if (!pack.Ds_ab.empty() || pack.real_blocks.size() != expected.size())
+            throw std::runtime_error("Private copy of shared geometry");
+        for (const auto& row : expected)
+            for (const auto& entry : row.second)
+            {
+                const auto& block = pack.real_blocks.at(row.first).at(entry.first);
+                if (block.data) throw std::runtime_error("Geometry view owns a private array");
+                if (!coefficients) continue;
+                const auto& ct = pack.real_transpose.at(row.first).at(entry.first);
+                const auto transposed = RI::LRI_Cal_Aux::tensor3_transpose(entry.second);
+                if (ct.data || ct.storage_size() != transposed.data->size())
+                    throw std::runtime_error("Invalid shared transpose");
+                for (std::size_t n = 0; n < ct.storage_size(); ++n)
+                    if (transposed.ptr()[n] != ct.read_ptr()[n]) throw std::runtime_error("Wrong Ct value");
+            }
+    }
+    auto copy = pack;
+    copy.materialize_blocks();
+    if (copy.geometry_window) throw std::runtime_error("Geometry window retained after restore");
+    require_same_blocks(expected,copy.Ds_ab);
+}
+
+// 每个进程至少两个中心，首进程多一个。对照串行 CPU，核查多轮广播及本地 H 的归约。
+void check_many_centres(int rank, int ranks)
+{
+    const int nat = 2*ranks + 1;
+    const Exchange::TC period{3,3,1};
+    const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+    std::map<int, Exchange::Tatom_pos> atoms;
+    std::set<int> all;
+    Map c,v,d;
+    for (int i = 0; i < nat; ++i)
+    {
+        atoms[i] = {double(i)/nat,0,0};
+        all.insert(i);
+        const Exchange::TAC key{i,{0,0,0}};
+        Tensor t({3,2,2}), w({3,3}), x({2,2});
+        t.ptr()[0] = 0.25 + i/128.0;
+        t.ptr()[11] = -0.5;
+        w.ptr()[0] = 0.75;
+        w.ptr()[8] = 0.5;
+        x.ptr()[0] = 0.5;
+        x.ptr()[3] = 0.25;
+        c[i][key] = t;
+        v[i][key] = w;
+        d[i][key] = x;
+    }
+    Exchange cpu;
+    cpu.set_parallel(MPI_COMM_SELF,atoms,lattice,period);
+    cpu.lri.cal_mode = RI::LRI_Cal_Mode::CPU;
+    cpu.set_Cs(c,0);
+    cpu.set_Vs(v,0);
+    cpu.set_Ds(d,0);
+    cpu.cal_Hs({"","",""});
+    Exchange gpu;
+    gpu.set_parallel(MPI_COMM_WORLD,atoms,lattice,period);
+    gpu.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
+    const auto local = [&](const Map& blocks) {
+        Map result;
+        for (int i = rank; i < nat; i += ranks) result[i] = blocks.at(i);
+        return result;
+    };
+    using Kind = RI::GeometryRows::Kind;
+    if (!RI::GeometryRows::install(gpu,local(c),0,Kind::C) ||
+        !RI::GeometryRows::install(gpu,local(v),0,Kind::V))
+        throw std::runtime_error("Multi-centre geometry rejected");
+    check_views(c,gpu.lri.data_pool.at("Cs_"),true,true);
+    check_views(v,gpu.lri.data_pool.at("Vs_"),true,false);
+    gpu.lri.data_pool.at("Cs_").split_centres = true;
+    gpu.set_Ds(local(d),0);
+    require_same_blocks(d,gpu.post_2D.saves.at("Ds_"));
+    Map output;
+    if (!exx_real::deliver(gpu,"",std::make_tuple(all,all),output) ||
+        !(std::abs(cpu.energy-gpu.energy) <= 1e-11))
+        throw std::runtime_error("Multi-centre energy mismatch");
+    const double error = require_same_blocks(cpu.Hs,output,1e-11);
+    auto& cp = gpu.lri.data_pool.at("Cs_");
+    auto& vp = gpu.lri.data_pool.at("Vs_");
+    if (!cp.resident || !vp.resident) throw std::runtime_error("Missing static EXX blocks");
+    std::weak_ptr<RI::GPU_Data::ResidentBlocks<double>> cached_c = cp.resident;
+    std::weak_ptr<RI::GPU_Data::ResidentBlocks<double>> cached_v = vp.resident;
+    const auto repeat = [&]() {
+        output.clear();
+        if (!exx_real::deliver(gpu,"",std::make_tuple(all,all),output))
+            throw std::runtime_error("Resident EXX fallback");
+        require_same_blocks(cpu.Hs,output,1e-11);
+    };
+    repeat();
+    if (cached_c.expired() || cached_v.expired()) throw std::runtime_error("Static EXX cache missed");
+    {
+        RI::GPU_Backend::Context context(gpu.mpi_comm);
+        RI::GPU_Data::prepare_geometry(cp,vp,vp.real_blocks,cp.real_blocks,context.queue(),0);
+        if (!cached_c.expired() || !cached_v.expired()) throw std::runtime_error("EXX budget ignored");
+    }
+    repeat();
+    cached_c = cp.resident;
+    cached_v = vp.resident;
+    if (!RI::GeometryRows::install(gpu,local(c),0,Kind::C) ||
+        !RI::GeometryRows::install(gpu,local(v),0,Kind::V) ||
+        !cached_c.expired() || !cached_v.expired())
+        throw std::runtime_error("Resident geometry survived replacement");
+    if (!rank) std::cout << "ranks=" << ranks << " nat=" << nat << " H_error=" << error << std::endl;
+}
+
 void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
 {
     const auto verify = [&](const Map& local, bool fast) {
+        std::weak_ptr<RI::MPI_Wrapper::GeometryWindow> previous = exx.lri.data_pool.at("Cs_").geometry_window;
         exx.set_Cs(local,0.0);
+        if (!previous.expired()) throw std::runtime_error("Geometry window leak on replacement");
         const auto& old_pack = exx.lri.data_pool.at("Cs_");
         const Map reference = old_pack.Ds_ab;
         const auto index = old_pack.index_Ds_ab;
         const bool used = RI::GeometryRows::install(exx,local,0.0,RI::GeometryRows::Kind::C);
         if (used != fast) throw std::runtime_error("Wrong C exchange path");
         const auto& pack = exx.lri.data_pool.at("Cs_");
-        require_same_blocks(reference,pack.Ds_ab);
+        check_views(reference,pack,fast,true);
         if (pack.index_Ds_ab != index || !exx.flag_finish.Cs)
             throw std::runtime_error("C index changed");
     };
-    Map local{{rank,c.at(rank)}};
+    Map local;
+    if (c.count(rank)) local[rank] = c.at(rank);
     if (real)
     {
         Map one_side;
-        one_side[rank];
         if (!rank) one_side = local;
+        verify(one_side,true);
+        // 单个 rank 改用等价自定义筛选器时，整组须退回原广播。
+        auto& filter = exx.lri.filter_funcs.at(RI::Label::ab::a);
+        const auto saved = filter;
+        if (!rank) filter = [saved](const Tensor& t, double threshold) { return saved(t,threshold); };
+        if (!RI::GeometryRows::install(exx,one_side,0,RI::GeometryRows::Kind::C))
+            throw std::runtime_error("Cannot broadcast owner rows");
+        check_views(Map{{0,c.at(0)}},exx.lri.data_pool.at("Cs_"),false,true);
+        filter = saved;
         verify(one_side,true);
         Map conflict = local;
         if (rank == 1) conflict[0] = c.at(0);
@@ -400,6 +531,11 @@ void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
         if (RI::GeometryRows::install(exx,local,0,RI::GeometryRows::Kind::C))
             throw std::runtime_error("Incomplete C receive set accepted");
         layout.a2 = backup;
+        const auto columns = layout.b01;
+        if (!rank) layout.b01.back() = layout.b01.front();
+        if (RI::GeometryRows::install(exx,local,0,RI::GeometryRows::Kind::C))
+            throw std::runtime_error("Repeated D receive key accepted");
+        layout.b01 = columns;
     }
     verify(local,real);
 }
@@ -429,7 +565,8 @@ void check_crossed(const Map& input, int rank)
     };
     auto v = symmetric({4,2});
     const auto d = symmetric({2,3});
-    v.erase(1-rank);
+    if (rank != 0) v.erase(0);
+    if (rank != 1) v.erase(1);
     const std::set<int> all{0,1};
     RI::GPU_Backend::Context device(MPI_COMM_WORLD);
     const auto queue = device.queue();
@@ -541,7 +678,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
     const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
     const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
     const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
-    exx.set_parallel(MPI_COMM_SELF, atoms, lattice, {3,1,1});
+    const Exchange::TC period{3,ranks > 2 ? 3 : 1,1};
+    exx.set_parallel(MPI_COMM_SELF, atoms, lattice, period);
     std::mt19937 rng(1234);
     std::uniform_real_distribution<double> sample(-0.3,0.3);
     const std::array<size_t,2> basis{2,3};
@@ -621,10 +759,17 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         const bool gpu_mode = mode == RI::LRI_Cal_Mode::GPU;
         auto& real_v = exx.lri.data_pool.at("Vs_").real_blocks;
         const bool clean_copy = gpu_mode && rank == 1 && pair == PairCase::one_sided;
-        const double saved = clean_copy ? real_v.at(0).at(perturbed).ptr()[0] : 0;
-        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved - 0.05;
+        RI::Tensor<double> saved;
+        if (clean_copy)
+        {
+            auto& block = real_v.at(0).at(perturbed);
+            saved = block;
+            block = RI::Tensor<double>(saved.shape);
+            std::copy_n(saved.read_ptr(),saved.storage_size(),block.ptr());
+            block.ptr()[0] -= 0.05;
+        }
         exx.cal_Hs({"","",suffix});
-        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved;
+        if (clean_copy) real_v.at(0).at(perturbed) = saved;
         if (gpu_mode && RI::GPU_Data::used_cross_pair() != paired)
             throw std::runtime_error("Unexpected EXX crossed path");
         if (joint)
@@ -647,7 +792,12 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
             gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(exx.mpi_comm, exx.Hs, all, all);
             Map reduced;
             if (RI::RealBlock::distribute(exx.mpi_comm,exx.Hs,reduced,2,exx.period,std::make_tuple(all,all)))
-                require_same_blocks(gathered,reduced);
+            {
+                // CPU 恢复后按周期像分工，三个以上进程可能同时贡献同一元素。
+                // LibComm 与 MPI_SUM 的加法顺序可能不同。GPU 的两个中心仍须精确一致。
+                const double tolerance = !gpu_mode && ranks > 2 ? 1e-14 : 0;
+                require_same_blocks(gathered,reduced,tolerance);
+            }
             else if (real_input)
                 throw std::runtime_error("Real H did not use block reduction");
         }
@@ -701,19 +851,24 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
             reference[sample] = channel(RI::LRI_Cal_Mode::CPU,false,"ref",false,false);
         }
     }
-    if (ranks == 2)
+    const auto owned = [rank](const Map& blocks) {
+        Map local;
+        if (blocks.count(rank)) local[rank] = blocks.at(rank);
+        return local;
+    };
+    if (ranks > 1)
     {
-        // 两个进程各自持有一个中心的导数。
-        exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, {3,1,1});
+        // 两个中心，进程数超过中心数时仍须参与集合通信。
+        exx.set_parallel(MPI_COMM_WORLD, atoms, lattice, period);
         check_geometry(exx,rank,original,real_geometry);
-        const Map local_v{{rank,v.at(rank)}};
+        const Map local_v = owned(v);
         exx.set_Vs(local_v,0);
         const auto reference_v = exx.lri.data_pool.at("Vs_");
         const bool direct_v = RI::GeometryRows::install(exx,local_v,0,RI::GeometryRows::Kind::V);
         if (direct_v != real_geometry || !exx.flag_finish.Vs ||
             reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
             throw std::runtime_error("Incorrect V communication");
-        require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
+        check_views(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_"),real_geometry,false);
         if (real_geometry && real_density && pair == PairCase::random) check_crossed(original,rank);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);
@@ -721,20 +876,20 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         {
             if (entry.first.compare(0, 2, "dC") == 0 || entry.first.compare(0, 2, "dV") == 0)
             {
-                entry.second.Ds_ab.erase(1-rank);
+                entry.second.Ds_ab = owned(entry.second.Ds_ab);
                 entry.second.local_derivative = true;
             }
         }
     }
     exx.lri.data_pool.at("Cs_").compact_geometry();
     exx.lri.data_pool.at("Vs_").compact_geometry();
-    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, ranks == 2);
+    const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, ranks > 1);
     const auto& transposed = exx.lri.data_pool.at("Cs_").real_transpose;
-    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.ptr();
+    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.read_ptr();
     const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
     if (real_geometry && real_density)
     {
-        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.ptr() != cached)
+        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.read_ptr() != cached)
         {
             throw std::runtime_error("EXX transpose was not reused");
         }
@@ -779,7 +934,7 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
     const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
     if (pair == PairCase::symmetric)
     {
-        // 只在进程 0 改动筛选掉的密度块。H 输入仍对称，dC 必须两端回退。
+        // 只在进程 0 改动筛选掉的密度块。H 输入仍对称，dC 必须全员回退。
         using Kernel = RI::GPU_Data::GradientKernel<int,int,3,Scalar,double>;
         const std::array<std::string,5> names{};
         auto& cp = exx.lri.data_pool.at("Cs_");
@@ -826,14 +981,14 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         const auto install = [&](const std::string& suffix, Sample sample) {
             const Map& input = densities[sample];
             if (ranks == 1) exx.set_Ds(input,0.01,suffix);
-            else exx.set_Ds(Map{{rank,input.at(rank)}},0.01,suffix);
+            else exx.set_Ds(owned(input),0.01,suffix);
             require_same_blocks(input,exx.post_2D.saves.at("Ds_"+suffix));
         };
         const auto run = [&](const std::string& suffix, Sample sample) {
             const bool real = sample != complex_down;
             const Values result = channel(RI::LRI_Cal_Mode::GPU,true,suffix,real,real);
             verify(result,sample);
-            if (ranks == 2)
+            if (ranks > 1)
             {
                 const std::set<int> all{0,1};
                 const auto gathered = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
@@ -908,6 +1063,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         if (!rank) y += 0.05;
         const std::array<std::string,5> names{"","","1","",""};
         RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,true}.evaluate(true,true);
+        if (exx.lri.data_pool.at("Cs_").resident || exx.lri.data_pool.at("Vs_").resident)
+            throw std::runtime_error("Gradient retained local H geometry");
         if (RI::GPU_Data::used_gradient_pair()) throw std::runtime_error("Asymmetric spin Y accepted");
         y = original_y;
         run("0",up);
@@ -915,6 +1072,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         // 虚部只来自进程 0 的 ↓ 输入。复数回退会展开共享几何。
         install("1",complex_down);
         run("1",complex_down);
+        if (exx.lri.data_pool.at("Cs_").resident || exx.lri.data_pool.at("Vs_").resident)
+            throw std::runtime_error("Complex channel retained real geometry");
         if (!exx.lri.data_pool.at("Cs_").real_transpose.empty())
             throw std::runtime_error("Stale transpose after complex spin");
         run("0",up);
@@ -972,7 +1131,7 @@ void check_local_exchange()
     }
 }
 
-void check_overlap_cache()
+void check_overlap_cache(int count)
 {
     using Cache = hsolver::OverlapCache<Scalar>;
     Cache cache;
@@ -980,12 +1139,18 @@ void check_overlap_cache()
     std::vector<Point> k{{0,0,0},{0.1,0,0},{0.2,0,0}};
     k.insert(k.end(), {{0,0,0},{0.1,0,0},{0.2,0,0}});
     std::vector<int> spins{0,0,0,1,1,1};
-    std::vector<int> ranks{0,1};
+    std::vector<int> ranks;
+    for (int i = 0; i < count; ++i) ranks.push_back(i);
     int desc[9] = {};
     auto expect = [&](Cache::Mode mode) {
         if (cache.prepare(k, spins, 6, 2, 2, desc, ranks) != mode)
             throw std::runtime_error("Unexpected overlap cache decision");
     };
+    // 3 个 k 点，2 进程最多各存两个，4/8 进程最多各存一个。
+    const auto large = cache.prepare(k, spins, 6, 2, 8192, desc, ranks);
+    if (large != (count == 2 ? Cache::disabled : Cache::fill)
+        || cache.prepare(k, spins, 6, 2, 8193, desc, ranks) != Cache::disabled)
+        throw std::runtime_error("Wrong per-rank S limit");
     expect(Cache::fill);
     std::vector<Scalar> work(4, Scalar(1,2));
     cache.save(0,work);
@@ -1205,7 +1370,7 @@ int main(int argc, char **argv)
     int supplied = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &supplied);
     const int ranks = RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD);
-    if (ranks > 2) throw std::runtime_error("Expected one or two MPI ranks");
+    if (ranks != 1 && !RI::RealBlock::supported(ranks)) throw std::runtime_error("Expected 1/2/4/8 ranks");
     if (ranks == 1)
     {
         check_reverse_integrals();
@@ -1214,7 +1379,7 @@ int main(int argc, char **argv)
         check_local_exchange();
         check_time_reversal();
         check_spin_mesh();
-        check_overlap_cache();
+        for (int count : {2,4,8}) check_overlap_cache(count);
         check_tiles(1);
         check_tiles(2);
         check_transform(17, 131, 11);
@@ -1222,7 +1387,9 @@ int main(int argc, char **argv)
     }
     else
     {
-        check_hamiltonian(RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD));
+        const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+        check_hamiltonian(rank,ranks);
+        check_many_centres(rank,ranks);
     }
     check_local_density();
     check_orientations();

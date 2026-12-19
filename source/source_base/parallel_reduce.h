@@ -28,6 +28,12 @@ struct MPI_Type<double>
 };
 
 template <>
+struct MPI_Type<long double>
+{
+    static const MPI_Datatype value;
+};
+
+template <>
 struct MPI_Type<float>
 {
     static const MPI_Datatype value;

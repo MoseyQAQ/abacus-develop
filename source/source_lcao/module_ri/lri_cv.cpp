@@ -16,9 +16,21 @@
 #include <RI/global/Global_Func-1.h>
 #include <omp.h>
 #include <limits>
+#include <set>
+#include <tuple>
 
 namespace
 {
+using Displacement = Abfs::Vector3_Order<double>;
+using Request = std::tuple<int, int, Displacement>;
+
+Displacement displacement_of(const UnitCell& cell, int a, const std::pair<int, std::array<int, 3>>& b)
+{
+    const ModuleBase::Vector3<double>& left = cell.atoms[cell.iat2it[a]].tau[cell.iat2ia[a]];
+    const ModuleBase::Vector3<double>& right = cell.atoms[cell.iat2it[b.first]].tau[cell.iat2ia[b.first]];
+    return -left + right + (RI_Util::array3_to_Vector3(b.second) * cell.latvec);
+}
+
 // 同一原子对在不同进程上可能先遇到相反方向。统一按元素类型、位移字典序求值，
 // 避免交换两中心后改变局部逆矩阵的舍入误差。原位自配对保持原方向。
 bool reverse_pair(int left, int right, const Abfs::Vector3_Order<double>& displacement)
@@ -161,6 +173,29 @@ auto LRI_CV<Tdata>::cal_datas(
     ModuleBase::timer::start("LRI_CV", "cal_datas");
 
     std::map<TA,std::map<TAC,Tresult>> Datas;
+    // 缓存按元素和位移索引。另一对本地原子也可能请求同一反向位移。
+    const bool local_cache = flags.count("local_Cws") && flags.at("local_Cws");
+    std::set<Request> requests;
+    std::map<std::string, bool> one_way = flags;
+    one_way["requested_only"] = true;
+    if (local_cache)
+    {
+        for (const TA a : list_A0)
+        {
+            for (const TAC& b : list_A1)
+            {
+                const int left = ucell.iat2it[a];
+                const int right = ucell.iat2it[b.first];
+                const Displacement delta = displacement_of(ucell, a, b);
+                const double forward = func_cal_Rcut(left, right);
+                const double backward = func_cal_Rcut(right, left);
+                if (delta.norm() * ucell.lat0 < std::min(forward, backward))
+                {
+                    requests.emplace(left, right, delta);
+                }
+            }
+        }
+    }
     std::vector<int> finished(progress ? list_A0.size() : 0);
     #pragma omp parallel
     for(size_t i0=0; i0<list_A0.size(); ++i0)
@@ -170,19 +205,17 @@ auto LRI_CV<Tdata>::cal_datas(
         {
             const TA iat0 = list_A0[i0];
             const TA iat1 = list_A1[i1].first;
-            const TC &cell1 = list_A1[i1].second;
             const int it0 = ucell.iat2it[iat0];
-            const int ia0 = ucell.iat2ia[iat0];
             const int it1 = ucell.iat2it[iat1];
-            const int ia1 = ucell.iat2ia[iat1];
-            const ModuleBase::Vector3<double> tau0 = ucell.atoms[it0].tau[ia0];
-            const ModuleBase::Vector3<double> tau1 = ucell.atoms[it1].tau[ia1];
             const double Rcut
                 = std::min(func_cal_Rcut(it0, it1), func_cal_Rcut(it1, it0));
-            const Abfs::Vector3_Order<double> R_delta = -tau0+tau1+(RI_Util::array3_to_Vector3(cell1)*ucell.latvec);
+            const Displacement R_delta = displacement_of(ucell, iat0, list_A1[i1]);
             if( R_delta.norm()*ucell.lat0 < Rcut )
             {
-                const Tresult Data = func_DPcal_data(it0, it1, R_delta, flags);
+                const Request other{it1, it0, -R_delta};
+                const bool both = !local_cache || requests.count(other);
+                const std::map<std::string, bool>& policy = both ? flags : one_way;
+                const Tresult Data = func_DPcal_data(it0, it1, R_delta, policy);
                 // if(Data.norm(std::numeric_limits<double>::max()) > threshold)
                 // {
                     #pragma omp critical(LRI_CV_cal_datas)
@@ -517,7 +550,8 @@ LRI_CV<Tdata>::DPcal_C_dC(
             const std::vector<RI::Tensor<Tdata>> C = LRI_CV_Tools::mul2(L,A);
             // 第二中心的系数只交换两个轨道指标，辅助基指标不变。
             RI::Tensor<Tdata> other_C;
-            if (reverse || flags.at("writable_Cws"))
+            const bool both = !flags.count("requested_only");
+            if (reverse || (both && flags.at("writable_Cws")))
             {
                 other_C = LRI_CV_Tools::transpose12(C[1], /*negate=*/false);
             }
@@ -525,8 +559,8 @@ LRI_CV<Tdata>::DPcal_C_dC(
             if(flags.at("writable_Cws"))
             {
                 pthread_rwlock_wrlock(&this->rwlock_Cw);
-                this->Cws[it0][it1][R] = C[0];
-                this->Cws[it1][it0][Rm] = other_C;
+                if (!reverse || both) this->Cws[it0][it1][R] = C[0];
+                if (reverse || both) this->Cws[it1][it0][Rm] = other_C;
                 pthread_rwlock_unlock(&this->rwlock_Cw);
             }
 
@@ -578,7 +612,7 @@ LRI_CV<Tdata>::DPcal_C_dC(
                 const std::vector<std::array<RI::Tensor<Tdata>,3>>
                     dC = LRI_CV_Tools::change_order(std::move(dC_tmp));
                 std::array<RI::Tensor<Tdata>, 3> other_dC;
-                if (reverse || flags.at("writable_dCws"))
+                if (reverse || (both && flags.at("writable_dCws")))
                 {
                     // d/d(-R) = -d/dR。转置和取负在写锁外只做一次。
                     other_dC = LRI_CV_Tools::transpose12(dC[1], /*negate=*/true);
@@ -586,8 +620,8 @@ LRI_CV<Tdata>::DPcal_C_dC(
                 if(flags.at("writable_dCws"))
                 {
                     pthread_rwlock_wrlock(&this->rwlock_dCw);
-                    this->dCws[it0][it1][R] = dC[0];
-                    this->dCws[it1][it0][Rm] = other_dC;
+                    if (!reverse || both) this->dCws[it0][it1][R] = dC[0];
+                    if (reverse || both) this->dCws[it1][it0][Rm] = other_dC;
                     pthread_rwlock_unlock(&this->rwlock_dCw);
                 }
                 return std::make_pair(requested_C, reverse ? other_dC : dC[0]);

@@ -373,14 +373,14 @@ void HSolverLCAO<T>::parakSolve_cusolver(HSMatrix<T>& hs,
     constexpr int DESCRIPTOR_BLACS_CONTEXT_INDEX = 1;
     using Cache = OverlapCache<T>;
     int mode = Cache::disabled;
-    if (world_size == 2)
+    if (Cache::supported(world_size))
     {
-        if (overlap_cache_ && pes->klist && overlap_cutoff == 0.0)
+        if (total_active_ranks == world_size && overlap_cache_ && pes->klist && overlap_cutoff == 0.0)
         {
             mode = overlap_cache_->prepare(pes->klist->kvec_d, pes->klist->isk, nks, nspin,
                                            nrow, this->ParaV->para_2d().desc(), active_ranks);
         }
-        // 任一进程未命中时两边一起重收，不能只在一侧跳过集合通信。
+        // 任一进程未命中时全员重收，保持集合通信顺序一致。
         Parallel_Reduce::reduce_min(mode);
     }
     const bool cached = mode != Cache::disabled;

@@ -43,6 +43,7 @@ endif()
 
 if(BUILD_TESTING)
   add_subdirectory(test_serial)
+  target_sources(MODULE_PW_basis_pw_serial PRIVATE unittests/test_pw_basis.cpp)
   if(ENABLE_MPI)
     add_subdirectory(test)
     add_subdirectory(kernels/test)

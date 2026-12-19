@@ -51,9 +51,9 @@ double H_Ewald_pw::compute_ewald(
     // int nt=0;
     int nrm = 0;
 
-    double ewaldg = 0.0;
+    // Keep the small G contributions through the pool sum, including on the rank with the background term.
+    long double ewaldg = 0.0L;
     double ewaldr = 0.0;
-    double ewalds = 0.0;
 
     ModuleBase::Vector3<double> dtau;
     double rmax = 0.0;
@@ -293,7 +293,7 @@ double H_Ewald_pw::compute_ewald(
     } // endif
 #endif
 
-    ewalds = 0.50 * ModuleBase::e2 * (ewaldg + ewaldr);
+    long double ewalds = 0.50 * ModuleBase::e2 * (ewaldg + ewaldr);
 
     // mohan fix bug 2010-07-26
     Parallel_Reduce::reduce_pool(ewalds);
@@ -306,7 +306,7 @@ double H_Ewald_pw::compute_ewald(
     }
 
     ModuleBase::timer::end("H_Ewald_pw", "compute_ewald");
-    return ewalds;
+    return static_cast<double>(ewalds);
 } // end function ewald
 
 void H_Ewald_pw::rgen(
