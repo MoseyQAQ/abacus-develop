@@ -216,15 +216,15 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bo
             }
         }
     }
-    const double degeneracy = channels == 1 ? 2.0 : 1.0;
-    this->get_force() *= -2.0 * degeneracy;
+    const double factor = ExxLriDetail::force_factor(channels);
+    this->get_force() *= factor;
     if (distributed)
     {
         RI::MPI_Wrapper::mpi_allreduce(this->get_force().c, 3 * ucell.nat, MPI_SUM, exchange.mpi_comm);
     }
     if (want_stress)
     {
-        this->get_stress() *= 2.0 * degeneracy / ucell.omega * ucell.lat0;
+        this->get_stress() *= -factor / ucell.omega * ucell.lat0;
         if (distributed)
         {
             RI::MPI_Wrapper::mpi_allreduce(this->get_stress().c, 9, MPI_SUM, exchange.mpi_comm);

@@ -3286,7 +3286,7 @@
 +#include "Blas_Interface-Tensor.h"
 --- a/include/RI/comm/Geometry_Window.h
 +++ b/include/RI/comm/Geometry_Window.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,111 @@
 +#pragma once
 +
 +#include "../global/MPI_Wrapper.h"
@@ -3355,6 +3355,11 @@
 +    GeometryWindow() = default;
 +
 +public:
++#ifdef RI_TEST_EXX_STREAM
++    bool counted = false;
++    static int& creations() { static int n = 0; return n; }
++    static int& releases() { static int n = 0; return n; }
++#endif
 +    GeometryWindow(const GeometryWindow&) = delete;
 +    GeometryWindow& operator=(const GeometryWindow&) = delete;
 +
@@ -3363,6 +3368,10 @@
 +        if (!count || count > std::numeric_limits<MPI_Aint>::max()/sizeof(double)) return {};
 +        auto result = std::shared_ptr<GeometryWindow>(new GeometryWindow);
 +        if (!result->allocate(comm,count*sizeof(double))) return {};
++#ifdef RI_TEST_EXX_STREAM
++        result->counted = true;
++        ++creations();
++#endif
 +        return result;
 +    }
 +
@@ -3382,6 +3391,9 @@
 +        if (locked) MPI_Win_unlock_all(window);
 +        if (window != MPI_WIN_NULL) MPI_Win_free(&window);
 +        if (node != MPI_COMM_NULL) MPI_Comm_free(&node);
++#ifdef RI_TEST_EXX_STREAM
++        if (counted) ++releases();
++#endif
 +    }
 +};
 +}
