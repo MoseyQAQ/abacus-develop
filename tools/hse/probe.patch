@@ -278,7 +278,7 @@
  #include "Dim.h"
  #include "GPU_Data_Mul.h"
  #include "GPU_Data_Output.h"
-@@ -147,6 +149,7 @@
+@@ -150,6 +152,7 @@
      void upload(UploadStage& stage)
      {
          if (!count) return;
@@ -286,23 +286,21 @@
          GPU_Backend::allocate(&device, count, queue);
          transfer(stage,device);
      }
-@@ -182,6 +185,7 @@
-             T* buffer = pinned;
-             const auto flush = [&]() {
-                 if (!used) return;
+@@ -200,11 +203,13 @@
+                     const T* source = tensors[i]->read_ptr()+(left-starts[i]);
+                     std::memcpy(buffer+(left-sent),source,(right-left)*sizeof(T));
+                 }
 +                HseProbe::Scope wait("h2d.pinned");
                  if (sent) GPU_Backend::sync(queue);
                  GPU_Backend::upload(used,buffer,device+sent,queue);
-                 sent += used;
-@@ -201,6 +205,7 @@
-                 }
+                 sent = end;
+                 buffer = buffer == pinned ? pinned + capacity : pinned;
              }
-             flush();
 +            HseProbe::Scope wait("h2d.pinned");
              GPU_Backend::sync(queue);
              return;
          }
-@@ -210,8 +215,14 @@
+@@ -214,8 +219,14 @@
          std::size_t sent = 0;
          const auto flush = [&]() {
              if (buffer.empty()) return;
@@ -317,7 +315,7 @@
              sent += buffer.size();
              buffer.clear();
          };
-@@ -363,7 +374,9 @@
+@@ -368,7 +379,9 @@
      // With V resident, C and Ct request identical sizes from the default
      // pool. Preserve reusable pages unless the device is under pressure.
      GPU_Backend::sync(queue);
@@ -327,7 +325,7 @@
  #endif
      TensorBuffer<T> data(queue,nullptr,nullptr,interaction);
      data.append(ct);
-@@ -502,8 +515,14 @@
+@@ -507,8 +520,14 @@
              for (std::size_t i = 0; i < sizes.size(); ++i)
              {
                  buffer.resize(sizes[i]*orbitals*cells);
@@ -342,7 +340,7 @@
                  for (std::size_t j = 0; j < sizes.size(); ++j)
                      for (std::size_t cell = 0; cell < cells; ++cell)
                      {
-@@ -662,6 +681,7 @@
+@@ -667,6 +686,7 @@
          workspace.queue_ = queue;
          GPU_Backend::allocate(&workspace.d_data, std::min(capacity,total)*(length+width),queue);
          void* stream = ddla::ddlaGetStream(queue);
@@ -350,7 +348,7 @@
          const int parts = sizeof(T)/sizeof(double);
          for (std::size_t s = 0; s+1 < panels.size(); ++s)
          {
-@@ -695,7 +715,10 @@
+@@ -700,7 +720,10 @@
                  ExxTiles::transfer(stream,Copy::scatter,A,k,parts,ab,na);
              }
          }
@@ -361,7 +359,7 @@
          return true;
      }
  #endif
-@@ -1021,9 +1044,13 @@
+@@ -1026,9 +1049,13 @@
      void single(Dim_mnk& dim, char opA, char opB, T** a, T** b, T** c) const
      {
          dim.upload(queue);
@@ -375,7 +373,7 @@
      }
  
      // The first GEMMs write disjoint workspace blocks, so group equal shapes
-@@ -1076,6 +1103,7 @@
+@@ -1081,6 +1108,7 @@
          last.upload(queue);
          reduce.upload(queue);
          out.upload(queue);
@@ -383,7 +381,7 @@
          std::size_t offset = 0;
          for (const auto& group : groups)
          {
-@@ -1098,7 +1126,10 @@
+@@ -1103,7 +1131,10 @@
                  offset += count;
              }
          }
@@ -394,7 +392,7 @@
      }
  
      void cross_density(const TA& i, const Row& arow, bool il, Product& m) const
-@@ -1400,6 +1431,7 @@
+@@ -1423,6 +1454,7 @@
      Blocks local_c, v, d, h;
      auto& cp = wrapper(Block::a);
      const Blocks& c = cp.real_blocks.empty() ? local_c : cp.real_blocks;
@@ -402,12 +400,12 @@
  #ifdef RI_TEST_EXX_STREAM
      used_cross_pair() = false;
  #endif
-@@ -1412,10 +1444,20 @@
+@@ -1435,10 +1467,20 @@
          vp.resident.reset();
          return false;
      }
--    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
-+    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm) && !HseProbe::symmetry();
+-    const bool paired = paired_inputs<Real>(cp,vp,c,v,d,period,comm);
++    const bool paired = paired_inputs<Real>(cp,vp,c,v,d,period,comm) && !HseProbe::symmetry();
  #ifdef RI_TEST_EXX_STREAM
      used_cross_pair() = paired;
  #endif
@@ -424,7 +422,7 @@
      // Every contraction starts with a V row. Removing other ranks' rows
      // partitions all four terms without splitting any inner product.
      if (cp.split_centres)
-@@ -1432,7 +1474,12 @@
+@@ -1455,7 +1497,12 @@
      auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
      if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
      using Buffer = TensorBuffer<Real>;
@@ -437,7 +435,7 @@
      with_orientations<Real>(queue, c, ct, v, {&v, &d},
          [&](const Buffer& data) {
              Engine first{period, queue, data, c, c, v, d, h, Real(1)};
-@@ -1444,19 +1491,27 @@
+@@ -1467,19 +1514,27 @@
              if (cp.resident) sum.ready(true);
              first.sum = &sum;
  #endif
@@ -465,7 +463,7 @@
              Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
          },cp.resident.get(),vp.resident.get());
  #ifdef __CUDA
-@@ -1464,15 +1519,36 @@
+@@ -1487,15 +1542,36 @@
      // 1 GiB remains, keep only the pool capacity for the next panel sum.
      if (cp.resident && ExxTiles::available_memory() < (1ul << 30))
      {
