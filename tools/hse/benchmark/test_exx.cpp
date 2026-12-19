@@ -366,6 +366,34 @@ void check_hamiltonian(int rank, int ranks)
     verify(all,all,false);
 }
 
+template<class Pack>
+void check_views(const Map& expected, const Pack& pack, bool shared, bool coefficients)
+{
+    if (bool(pack.geometry_window) != shared) throw std::runtime_error("Wrong geometry storage");
+    if (shared)
+    {
+        if (!pack.Ds_ab.empty() || pack.real_blocks.size() != expected.size())
+            throw std::runtime_error("Private copy of shared geometry");
+        for (const auto& row : expected)
+            for (const auto& entry : row.second)
+            {
+                const auto& block = pack.real_blocks.at(row.first).at(entry.first);
+                if (block.data) throw std::runtime_error("Geometry view owns a private array");
+                if (!coefficients) continue;
+                const auto& ct = pack.real_transpose.at(row.first).at(entry.first);
+                const auto transposed = RI::LRI_Cal_Aux::tensor3_transpose(entry.second);
+                if (ct.data || ct.storage_size() != transposed.data->size())
+                    throw std::runtime_error("Invalid shared transpose");
+                for (std::size_t n = 0; n < ct.storage_size(); ++n)
+                    if (transposed.ptr()[n] != ct.read_ptr()[n]) throw std::runtime_error("Wrong Ct value");
+            }
+    }
+    auto copy = pack;
+    copy.materialize_blocks();
+    if (copy.geometry_window) throw std::runtime_error("Geometry window retained after restore");
+    require_same_blocks(expected,copy.Ds_ab);
+}
+
 // 每个进程至少两个中心，首进程多一个。对照串行 CPU，核查多轮广播及本地 H 的归约。
 void check_many_centres(int rank, int ranks)
 {
@@ -410,8 +438,8 @@ void check_many_centres(int rank, int ranks)
     if (!RI::GeometryRows::install(gpu,local(c),0,Kind::C) ||
         !RI::GeometryRows::install(gpu,local(v),0,Kind::V))
         throw std::runtime_error("Multi-centre geometry rejected");
-    require_same_blocks(c,gpu.lri.data_pool.at("Cs_").Ds_ab);
-    require_same_blocks(v,gpu.lri.data_pool.at("Vs_").Ds_ab);
+    check_views(c,gpu.lri.data_pool.at("Cs_"),true,true);
+    check_views(v,gpu.lri.data_pool.at("Vs_"),true,false);
     gpu.lri.data_pool.at("Cs_").split_centres = true;
     gpu.set_Ds(local(d),0);
     require_same_blocks(d,gpu.post_2D.saves.at("Ds_"));
@@ -426,14 +454,16 @@ void check_many_centres(int rank, int ranks)
 void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
 {
     const auto verify = [&](const Map& local, bool fast) {
+        std::weak_ptr<RI::MPI_Wrapper::GeometryWindow> previous = exx.lri.data_pool.at("Cs_").geometry_window;
         exx.set_Cs(local,0.0);
+        if (!previous.expired()) throw std::runtime_error("Geometry window leak on replacement");
         const auto& old_pack = exx.lri.data_pool.at("Cs_");
         const Map reference = old_pack.Ds_ab;
         const auto index = old_pack.index_Ds_ab;
         const bool used = RI::GeometryRows::install(exx,local,0.0,RI::GeometryRows::Kind::C);
         if (used != fast) throw std::runtime_error("Wrong C exchange path");
         const auto& pack = exx.lri.data_pool.at("Cs_");
-        require_same_blocks(reference,pack.Ds_ab);
+        check_views(reference,pack,fast,true);
         if (pack.index_Ds_ab != index || !exx.flag_finish.Cs)
             throw std::runtime_error("C index changed");
     };
@@ -443,6 +473,15 @@ void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
     {
         Map one_side;
         if (!rank) one_side = local;
+        verify(one_side,true);
+        // 单个 rank 改用等价自定义筛选器时，整组须退回原广播。
+        auto& filter = exx.lri.filter_funcs.at(RI::Label::ab::a);
+        const auto saved = filter;
+        if (!rank) filter = [saved](const Tensor& t, double threshold) { return saved(t,threshold); };
+        if (!RI::GeometryRows::install(exx,one_side,0,RI::GeometryRows::Kind::C))
+            throw std::runtime_error("Cannot broadcast owner rows");
+        check_views(Map{{0,c.at(0)}},exx.lri.data_pool.at("Cs_"),false,true);
+        filter = saved;
         verify(one_side,true);
         Map conflict = local;
         if (rank == 1) conflict[0] = c.at(0);
@@ -695,10 +734,17 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         const bool gpu_mode = mode == RI::LRI_Cal_Mode::GPU;
         auto& real_v = exx.lri.data_pool.at("Vs_").real_blocks;
         const bool clean_copy = gpu_mode && rank == 1 && pair == PairCase::one_sided;
-        const double saved = clean_copy ? real_v.at(0).at(perturbed).ptr()[0] : 0;
-        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved - 0.05;
+        RI::Tensor<double> saved;
+        if (clean_copy)
+        {
+            auto& block = real_v.at(0).at(perturbed);
+            saved = block;
+            block = RI::Tensor<double>(saved.shape);
+            std::copy_n(saved.read_ptr(),saved.storage_size(),block.ptr());
+            block.ptr()[0] -= 0.05;
+        }
         exx.cal_Hs({"","",suffix});
-        if (clean_copy) real_v.at(0).at(perturbed).ptr()[0] = saved;
+        if (clean_copy) real_v.at(0).at(perturbed) = saved;
         if (gpu_mode && RI::GPU_Data::used_cross_pair() != paired)
             throw std::runtime_error("Unexpected EXX crossed path");
         if (joint)
@@ -797,7 +843,7 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         if (direct_v != real_geometry || !exx.flag_finish.Vs ||
             reference_v.index_Ds_ab != exx.lri.data_pool.at("Vs_").index_Ds_ab)
             throw std::runtime_error("Incorrect V communication");
-        require_same_blocks(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_").Ds_ab);
+        check_views(reference_v.Ds_ab,exx.lri.data_pool.at("Vs_"),real_geometry,false);
         if (real_geometry && real_density && pair == PairCase::random) check_crossed(original,rank);
         exx.lri.data_pool.at("Cs_").split_centres = true;
         check_density(exx,rank,d,real_density);
@@ -814,11 +860,11 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
     exx.lri.data_pool.at("Vs_").compact_geometry();
     const std::vector<Scalar> gpu = evaluate(RI::LRI_Cal_Mode::GPU, ranks > 1);
     const auto& transposed = exx.lri.data_pool.at("Cs_").real_transpose;
-    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.ptr();
+    const double* cached = transposed.empty() ? nullptr : transposed.begin()->second.begin()->second.read_ptr();
     const std::vector<Scalar> joint = evaluate(RI::LRI_Cal_Mode::GPU, true);
     if (real_geometry && real_density)
     {
-        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.ptr() != cached)
+        if (!cached || transposed.empty() || transposed.begin()->second.begin()->second.read_ptr() != cached)
         {
             throw std::runtime_error("EXX transpose was not reused");
         }

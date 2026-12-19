@@ -111,7 +111,7 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1366 @@
+@@ -0,0 +1,1368 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
@@ -201,7 +201,7 @@
 +            for (const auto& block : row.second)
 +            {
 +                const Mat& t = block.second;
-+                if (!t.empty() && offsets.emplace(t.ptr(), count).second)
++                if (!t.empty() && offsets.emplace(t.read_ptr(), count).second)
 +                {
 +                    tensors.push_back(&t);
 +                    count += t.shape.get_shape_all();
@@ -235,10 +235,11 @@
 +            };
 +            for (const Mat* t : tensors)
 +            {
-+                for (std::size_t start = 0; start < t->data->size(); )
++                const std::size_t length = t->storage_size();
++                for (std::size_t start = 0; start < length; )
 +                {
-+                    const std::size_t n = std::min(capacity-used,t->data->size()-start);
-+                    std::memcpy(buffer+used,t->ptr()+start,n*sizeof(T));
++                    const std::size_t n = std::min(capacity-used,length-start);
++                    std::memcpy(buffer+used,t->read_ptr()+start,n*sizeof(T));
 +                    start += n;
 +                    used += n;
 +                    if (used == capacity) flush();
@@ -263,15 +264,15 @@
 +        {
 +            const std::size_t n = t->shape.get_shape_all();
 +            if (buffer.size() + n > capacity) flush();
-+            buffer.insert(buffer.end(), t->ptr(), t->ptr() + n);
++            buffer.insert(buffer.end(), t->read_ptr(), t->read_ptr() + n);
 +        }
 +        flush();
 +    }
 +
 +    T* operator()(const Mat& t) const
 +    {
-+        if (!parent) return device + offsets.at(t.ptr());
-+        const auto it = offsets.find(t.ptr());
++        if (!parent) return device + offsets.at(t.read_ptr());
++        const auto it = offsets.find(t.read_ptr());
 +        return it == offsets.end() ? (*parent)(t) : device + it->second;
 +    }
 +};
@@ -1219,9 +1220,9 @@
 +        {
 +            const auto& src = item.second;
 +            Tensor<Real> r(src.shape);
-+            for (std::size_t i = 0; i < src.data->size(); ++i)
++            for (std::size_t i = 0; i < src.storage_size(); ++i)
 +            {
-+                const auto value = src.ptr()[i];
++                const auto value = src.read_ptr()[i];
 +                if (std::imag(value) != 0) return false;
 +                r.ptr()[i] = std::real(value);
 +            }
@@ -1264,23 +1265,24 @@
 +        for (const auto& item : row.second)
 +        {
 +            const auto& a = item.second;
-+            if (!a.data || !a.data->size() || a.shape.size() != (coefficients ? 3 : 2) ||
-+                a.shape.get_shape_all() != a.data->size())
++            if (!a.storage_size() || a.shape.size() != (coefficients ? 3 : 2) ||
++                a.shape.get_shape_all() != a.storage_size())
 +            {
 +                valid = 0;
 +                continue;
 +            }
 +            if (coefficients)
 +            {
-+                for (std::size_t n = 0; n < a.data->size(); ++n)
-+                    valid &= std::isfinite(a.ptr()[n]);
++                const std::size_t length = a.storage_size();
++                const auto* values = a.read_ptr();
++                for (std::size_t n = 0; n < length; ++n) valid &= std::isfinite(values[n]);
 +                continue;
 +            }
 +            const auto& key = item.first;
 +            const auto& b = Global_Func::find(blocks,key.first,
 +                std::make_pair(row.first,(-key.second) % period));
-+            if (!b.data || b.shape.size() != 2 || b.shape[0] != a.shape[1] ||
-+                b.shape[1] != a.shape[0] || b.data->size() != a.data->size())
++            if (b.shape.size() != 2 || b.shape[0] != a.shape[1] ||
++                b.shape[1] != a.shape[0] || b.storage_size() != a.storage_size())
 +            {
 +                valid = 0;
 +                continue;
@@ -1288,8 +1290,8 @@
 +            for (std::size_t i = 0; i < a.shape[0]; ++i)
 +                for (std::size_t j = 0; j < a.shape[1]; ++j)
 +                {
-+                    const double x = a.ptr()[i*a.shape[1]+j];
-+                    const double y = b.ptr()[j*a.shape[0]+i];
++                    const double x = a.read_ptr()[i*a.shape[1]+j];
++                    const double y = b.read_ptr()[j*a.shape[0]+i];
 +                    const double scale = std::max({1.,std::abs(x),std::abs(y)});
 +                    valid &= std::isfinite(x) && std::isfinite(y) && std::abs(x-y) <= 1e-12*scale;
 +                }
@@ -1430,8 +1432,8 @@
 +        {
 +            auto& target = result[row.first][item.first];
 +            if (target.empty()) target = Tensor<Complex>(item.second.shape);
-+            for (std::size_t n = 0; n < item.second.data->size(); ++n)
-+                target.ptr()[n] += factor * item.second.ptr()[n];
++            for (std::size_t n = 0; n < item.second.storage_size(); ++n)
++                target.ptr()[n] += factor * item.second.read_ptr()[n];
 +        }
 +    return true;
 +}
@@ -1703,7 +1705,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,321 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -1763,7 +1765,7 @@
 +        static std::complex<Real> dot(const Tensor<std::complex<Real>>& a, const Tensor<Real>& b)
 +        {
 +            std::complex<Real> result{};
-+            for (std::size_t n = 0; n < a.data->size(); ++n) result += a.ptr()[n]*b.ptr()[n];
++            for (std::size_t n = 0; n < a.storage_size(); ++n) result += a.read_ptr()[n]*b.read_ptr()[n];
 +            return result;
 +        }
 +
@@ -1774,9 +1776,9 @@
 +            if (!real.empty())
 +            {
 +                const std::size_t axis = n < N ? n : (n-N)/N;
-+                if (seen[axis] != real.ptr())
++                if (seen[axis] != real.read_ptr())
 +                {
-+                    seen[axis] = real.ptr();
++                    seen[axis] = real.read_ptr();
 +                    dots[axis] = dot(coeff,real);
 +                }
 +                value = dots[axis];
@@ -1805,7 +1807,11 @@
 +                if (reverse)
 +                {
 +                    const Key key{row.first, (-item.first.second) % exx.period};
-+                    Mat reversed = t.transpose();
++                    Mat reversed({t.shape[1],t.shape[0]});
++                    const U* source = t.read_ptr();
++                    for (std::size_t i = 0; i < t.shape[0]; ++i)
++                        for (std::size_t j = 0; j < t.shape[1]; ++j)
++                            reversed.ptr()[j*t.shape[0]+i] = source[i*t.shape[1]+j];
 +                    if (conjugate) reversed = reversed.conjugate();
 +                    dst[item.first.first][key] = std::move(reversed);
 +                }
@@ -2023,7 +2029,8 @@
 +}
 --- a/include/RI/ri/Data_Pack.h
 +++ b/include/RI/ri/Data_Pack.h
-@@ -10,4 +10,7 @@
+@@ -9,6 +9,9 @@
+ #include "../global/Global_Func-1.h"
  #include "Label.h"
  
 +#include <algorithm>
@@ -2031,9 +2038,13 @@
 +#include <type_traits>
  #include <vector>
  #include <map>
-@@ -17,4 +20,118 @@
+ #include <set>
+@@ -16,6 +19,122 @@
+ namespace RI
  {
  
++namespace MPI_Wrapper { class GeometryWindow; }
++
 +// Read immutable input rows in parallel. Publish only complete, nonempty
 +// rows in key order. A rejected conversion leaves the destination untouched.
 +template<class Input, class Output, class Convert>
@@ -2150,7 +2161,9 @@
 +
  template<typename TA, typename TC, typename Tdata>
  struct Data_Pack
-@@ -25,4 +142,85 @@
+ {
+@@ -24,6 +143,90 @@
+ 
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
 +
@@ -2166,6 +2179,8 @@
 +    using Scalar = Tdata;
 +    using RealTensor = Tensor<Tdata_real>;
 +    using DerivativeCache = std::map<const Tdata*, RealTensor>;
++    // The window belongs to the collective pack, not to individual row copies.
++    std::shared_ptr<MPI_Wrapper::GeometryWindow> geometry_window;
 +    std::map<TA, std::map<TAC, RealTensor>> real_blocks;
 +
 +    decltype(real_blocks) real_transpose;
@@ -2179,18 +2194,18 @@
 +            for (auto it = row.second.begin(); it != row.second.end(); )
 +            {
 +                const auto& src = it->second;
-+                const Tdata* data = src.ptr();
++                const Tdata* data = src.read_ptr();
 +                auto match = shared.find(data);
 +                if (match == shared.end())
 +                {
 +                    RealTensor dst(src.shape);
 +                    std::size_t n = 0;
-+                    for (; n < src.data->size(); ++n)
++                    for (; n < src.storage_size(); ++n)
 +                    {
 +                        if (std::imag(data[n]) != 0) break;
 +                        dst.ptr()[n] = std::real(data[n]);
 +                    }
-+                    if (n != src.data->size()) { ++it; continue; }
++                    if (n != src.storage_size()) { ++it; continue; }
 +                    match = shared.emplace(data, std::move(dst)).first;
 +                }
 +                real_blocks[row.first][it->first] = RealTensor(src.shape,match->second.data);
@@ -2219,10 +2234,11 @@
 +            for (const auto& item : row.second)
 +            {
 +                Tensor<Tdata> dst(item.second.shape);
-+                std::copy_n(item.second.ptr(), item.second.data->size(), dst.ptr());
++                std::copy_n(item.second.read_ptr(), item.second.storage_size(), dst.ptr());
 +                Ds_ab[row.first][item.first] = std::move(dst);
 +            }
 +        real_blocks.clear();
++        geometry_window.reset();
 +    }
 +
 +    void materialize_stress()
@@ -2236,7 +2252,9 @@
 +    }
  };
  
-@@ -41,4 +239,15 @@
+ 
+@@ -40,8 +243,19 @@
+ 		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
 +    // Generic contractions always access full tensors, including when a
@@ -2252,9 +2270,15 @@
 +
  	std::map<std::string, Data_Pack<TA,TC,Tdata>> &data_pool;
  	std::unordered_map<Label::ab, std::string> &data_ab_name;
+ };
+ 
+-}
+\ No newline at end of file
++}
 --- a/include/RI/ri/LRI-set.hpp
 +++ b/include/RI/ri/LRI-set.hpp
-@@ -46,19 +46,35 @@
+@@ -45,21 +45,37 @@
+ 		{"threshold_filter", 0.0}};
  	const std::map<std::string, double> para = Map_Operator::cover(para_default, para_in);
  
 -	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_new =
@@ -2305,7 +2329,9 @@
 +    }
  
  	const std::string save_name =
-@@ -69,4 +85,10 @@
+ 		save_name_in!="default"
+@@ -68,6 +84,13 @@
+ 	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
 +    this->data_pool[save_name].split_centres = false;
@@ -2313,9 +2339,18 @@
 +    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
 +	this->data_pool[save_name].real_transpose.clear();
++    this->data_pool[save_name].geometry_window.reset();
 +    this->data_pool[save_name].diagonal_columns = {};
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
+ 	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);
+@@ -80,4 +103,4 @@
+ 	this->data_pool.erase(save_name);
+ }
+ 
+-}
+\ No newline at end of file
++}
 --- a/include/RI/ri/LRI.hpp
 +++ b/include/RI/ri/LRI.hpp
 @@ -12,17 +12,37 @@
@@ -2646,7 +2681,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,313 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -2654,6 +2689,8 @@
 +#include "Real_Block_Reduce.h"
 +#include "../global/Array_Operator.h"
 +#include "../ri/Label.h"
++#include "Geometry_Window.h"
++#include <iostream>
 +
 +namespace RI
 +{
@@ -2784,6 +2821,49 @@
 +    return previous == value;
 +}
 +
++struct Block
++{
++    int row;
++    Key key;
++    Shape_Vector shape;
++    std::size_t offset;
++};
++
++template<class Pack>
++void share(Pack& pack, const Map& owned, const std::vector<Block>& blocks, int rank,
++           int ranks, bool c, std::size_t total, std::shared_ptr<MPI_Wrapper::GeometryWindow> window)
++{
++    using Real = Tensor<double>;
++    double* base = window->data();
++    // First touch is distributed across owners. No remote complex blocks,
++    // intermediate full map or private transpose are allocated here.
++    #pragma omp parallel for schedule(dynamic)
++    for (std::size_t n = 0; n < blocks.size(); ++n)
++    {
++        const Block& b = blocks[n];
++        if (b.row%ranks != rank) continue;
++        const Scalar* source = owned.at(b.row).at(b.key).ptr();
++        double* dst = base+b.offset;
++        const std::size_t length = b.shape.get_shape_all();
++        for (std::size_t k = 0; k < length; ++k) dst[k] = source[k].real();
++        if (!c) continue;
++        const auto& s = b.shape;
++        for (std::size_t i = 0; i < s[0]; ++i)
++            for (std::size_t j = 0; j < s[1]; ++j)
++                std::copy_n(dst+(i*s[1]+j)*s[2],s[2],dst+total+(j*s[0]+i)*s[2]);
++    }
++    window->publish();
++    pack.geometry_window = std::move(window);
++    for (const auto& b : blocks)
++    {
++        const auto& s = b.shape;
++        pack.real_blocks[b.row].emplace(b.key,Real::read_only(s,base+b.offset));
++        if (c) pack.real_transpose[b.row].emplace(b.key,
++            Real::read_only({s[1],s[0],s[2]},base+total+b.offset));
++    }
++    pack.index_Ds_ab = RI_Tools::get_index(pack.real_blocks);
++}
++
 +template<class Exchange, class Other>
 +bool install(Exchange&, const Other&, double, Kind) { return false; }
 +
@@ -2817,6 +2897,15 @@
 +    MPI_Wrapper::mpi_allreduce(valid,MPI_MIN,comm);
 +    if (!valid) return false;
 +
++    using Labels = std::vector<Label::ab>;
++    const Labels labels = c ? Labels{Label::ab::a,Label::ab::b} : Labels{Label::ab::a0b0};
++    const std::string name = c ? "Cs_" : "Vs_";
++    using Filter = MaxBlockFilter<Scalar>;
++    int standard = 1;
++    for (const auto label : labels)
++        if (!exx.lri.filter_funcs.at(label).template target<Filter>()) standard = 0;
++    MPI_Wrapper::mpi_allreduce(standard,MPI_MIN,comm);
++
 +    // The owner is determined by the row. MAX merges disjoint descriptors
 +    // only, never the integral values. Zero shape denotes a missing block.
 +    using namespace Array_Operator;
@@ -2836,6 +2925,8 @@
 +                valid = 0;
 +                continue;
 +            }
++            // Apply the same final screening before publishing the layout.
++            if (standard && !Filter{}(t,threshold)) continue;
 +            auto* shape = dims.data()+ndim*(row.first*columns+col);
 +            std::copy_n(t.shape.begin(),ndim,shape);
 +        }
@@ -2853,6 +2944,7 @@
 +
 +    std::vector<std::size_t> aux(atoms);
 +    std::vector<std::size_t> orbitals(atoms);
++    std::vector<Block> blocks;
 +    std::size_t total = 0;
 +    for (int a = 0; a < atoms; ++a)
 +        for (std::size_t col = 0; col < columns; ++col)
@@ -2864,19 +2956,38 @@
 +            if (c && (!match(orbitals[a],shape[1]) || !match(orbitals[key.first],shape[2]))) return false;
 +            if (!c && !match(aux[key.first],shape[1])) return false;
 +            const Shape_Vector sizes = c ? Shape_Vector{shape[0],shape[1],shape[2]} : Shape_Vector{shape[0],shape[1]};
++            if (sizes.get_shape_all() > std::numeric_limits<std::size_t>::max()/2-total) return false;
++            blocks.push_back({a,key,sizes,total});
 +            total += sizes.get_shape_all();
-+            if (a%ranks != rank) full[a].emplace(key,Matrix(sizes));
++        }
++
++    const std::size_t count = c ? 2*total : total;
++    auto window = MPI_Wrapper::GeometryWindow::create(comm,standard ? count : 0);
++    if (window)
++    {
++        exx.lri.set_tensors_map2(Map{},labels,{{"flag_period",false},{"flag_comm",false},
++                                              {"flag_filter",false}},name);
++        share(exx.lri.data_pool.at(name),full,blocks,rank,ranks,c,total,std::move(window));
++        if (!rank) std::cout << " EXX shared_geometry " << name << " bytes=" << count*sizeof(double) << std::endl;
++    }
++    else
++    {
++        // Retain the original private broadcast if a node window is unavailable.
++        Map broadcast;
++        for (const auto& b : blocks)
++        {
++            if (b.row%ranks == rank) broadcast[b.row].emplace(b.key,full.at(b.row).at(b.key));
++            else broadcast[b.row].emplace(b.key,Matrix(b.shape));
 +        }
 +#ifdef RI_TEST_EXX_STREAM
-+    const std::size_t capacity = 7;
++        const std::size_t capacity = 7;
 +#else
-+    const std::size_t capacity = (64ul << 20)/sizeof(double);
++        const std::size_t capacity = (64ul << 20)/sizeof(double);
 +#endif
-+    transfer(comm,full,std::min(total,capacity));
-+    using Labels = std::vector<Label::ab>;
-+    const Labels labels = c ? Labels{Label::ab::a,Label::ab::b} : Labels{Label::ab::a0b0};
-+    exx.lri.set_tensors_map2(full,labels,{{"flag_period",false},{"flag_comm",false},
-+                                        {"threshold_filter",threshold}},c ? "Cs_" : "Vs_");
++        transfer(comm,broadcast,std::min(total,capacity));
++        exx.lri.set_tensors_map2(broadcast,labels,{{"flag_period",false},{"flag_comm",false},
++                                             {"threshold_filter",threshold}},name);
++    }
 +    if (c) exx.flag_finish.Cs = true;
 +    else exx.flag_finish.Vs = true;
 +    return true;
@@ -2884,3 +2995,161 @@
 +}
 +}
 +#endif
+--- a/include/RI/global/Tensor.h
++++ b/include/RI/global/Tensor.h
+@@ -12,6 +12,7 @@
+ #include <valarray>
+ #include <initializer_list>
+ #include <cassert>
++#include <stdexcept>
+ 
+ // Attention: Unless using t2=t1.copy() explicitly, t2 and t1 share the same memory for all t2=t1, t2(t1), ...
+ 
+@@ -21,7 +22,25 @@
+ template<typename T>
+ class Tensor
+ {
++    // Borrowed from the enclosing geometry pack, never passed to mutable kernels.
++    const T* view = nullptr;
++
+ public:
++    static Tensor read_only(const Shape_Vector& sizes, const T* address)
++    {
++        Tensor result;
++        result.shape = sizes;
++        result.view = address;
++        return result;
++    }
++
++    const T* read_ptr() const { return view ? view : ptr(); }
++    std::size_t storage_size() const
++    {
++        if (view) return shape.get_shape_all();
++        return data ? data->size() : 0;
++    }
++
+ 	Shape_Vector shape;
+ 	std::shared_ptr<std::valarray<T>> data=nullptr;
+ 
+@@ -51,7 +70,11 @@
+ 	// if(p==std::numeric_limits<double>::max())    ||d||_max = max_i |d_i|
+ 	Global_Func::To_Real_t<T> norm(const double p) const;
+ 
+-	T* ptr()const{ return &(*this->data)[0]; }
++	T* ptr() const
++    {
++        if (view) throw std::logic_error("Mutable access to shared EXX geometry");
++        return &(*this->data)[0];
++    }
+ 
+ 	bool empty() const { return shape.empty(); }
+ 
+@@ -114,4 +137,4 @@
+ extern std::array<std::array<std::array<std::array<T,N3>,N2>,N1>,N0> to_array(const Tensor<T> &t);
+ }
+ 
+-#include "Blas_Interface-Tensor.h"
+\ No newline at end of file
++#include "Blas_Interface-Tensor.h"
+--- a/include/RI/comm/Geometry_Window.h
++++ b/include/RI/comm/Geometry_Window.h
+@@ -0,0 +1,99 @@
++#pragma once
++
++#include "../global/MPI_Wrapper.h"
++#include <limits>
++#include <memory>
++#include <stdexcept>
++#ifdef __linux__
++#include <sys/statvfs.h>
++#endif
++
++namespace RI
++{
++namespace MPI_Wrapper
++{
++// One collective lifetime per geometry pack. No MPI calls from worker threads.
++// The window may be written only until publish(), by disjoint row owners.
++class GeometryWindow
++{
++    MPI_Comm node = MPI_COMM_NULL;
++    MPI_Win window = MPI_WIN_NULL;
++    bool locked = false;
++    double* base = nullptr;
++
++    static bool agree(MPI_Comm comm, int valid)
++    {
++        mpi_allreduce(valid,MPI_MIN,comm);
++        return valid != 0;
++    }
++
++    static bool capacity(std::size_t bytes)
++    {
++#ifdef __linux__
++        struct statvfs space{};
++        if (statvfs("/dev/shm",&space) != 0 || !space.f_frsize) return false;
++        const std::size_t reserve = 256ul << 20;
++        return (bytes+reserve)/space.f_frsize < space.f_bavail;
++#else
++        return false;
++#endif
++    }
++
++    bool allocate(MPI_Comm comm, std::size_t bytes)
++    {
++        const int rank = mpi_get_rank(comm);
++        const int rc = MPI_Comm_split_type(comm,MPI_COMM_TYPE_SHARED,rank,MPI_INFO_NULL,&node);
++        if (!agree(comm,rc == MPI_SUCCESS && node != MPI_COMM_NULL &&
++                    mpi_get_size(node) == mpi_get_size(comm) && capacity(bytes))) return false;
++        if (!agree(node,MPI_Comm_set_errhandler(node,MPI_ERRORS_RETURN) == MPI_SUCCESS)) return false;
++        double* local = nullptr;
++        const int status = MPI_Win_allocate_shared(rank ? 0 : MPI_Aint(bytes),sizeof(double),
++                                                   MPI_INFO_NULL,node,&local,&window);
++        if (!agree(node,status == MPI_SUCCESS && window != MPI_WIN_NULL)) return false;
++        MPI_Aint length = 0;
++        int unit = 0, present = 0;
++        int* model = nullptr;
++        const bool usable = MPI_Win_set_errhandler(window,MPI_ERRORS_RETURN) == MPI_SUCCESS &&
++            MPI_Win_shared_query(window,0,&length,&unit,&base) == MPI_SUCCESS &&
++            length == MPI_Aint(bytes) && unit == sizeof(double) && base &&
++            MPI_Win_get_attr(window,MPI_WIN_MODEL,&model,&present) == MPI_SUCCESS &&
++            present && *model == MPI_WIN_UNIFIED;
++        if (!agree(node,usable)) return false;
++        locked = MPI_Win_lock_all(0,window) == MPI_SUCCESS;
++        return agree(node,locked);
++    }
++
++    GeometryWindow() = default;
++
++public:
++    GeometryWindow(const GeometryWindow&) = delete;
++    GeometryWindow& operator=(const GeometryWindow&) = delete;
++
++    static std::shared_ptr<GeometryWindow> create(MPI_Comm comm, std::size_t count)
++    {
++        if (!count || count > std::numeric_limits<MPI_Aint>::max()/sizeof(double)) return {};
++        auto result = std::shared_ptr<GeometryWindow>(new GeometryWindow);
++        if (!result->allocate(comm,count*sizeof(double))) return {};
++        return result;
++    }
++
++    double* data() const { return base; }
++
++    void publish()
++    {
++        const int written = MPI_Win_sync(window);
++        const int barrier = MPI_Barrier(node);
++        const int visible = MPI_Win_sync(window);
++        if (!agree(node,written == MPI_SUCCESS && barrier == MPI_SUCCESS && visible == MPI_SUCCESS))
++            throw std::runtime_error("LibRI shared geometry synchronization failed");
++    }
++
++    ~GeometryWindow()
++    {
++        if (locked) MPI_Win_unlock_all(window);
++        if (window != MPI_WIN_NULL) MPI_Win_free(&window);
++        if (node != MPI_COMM_NULL) MPI_Comm_free(&node);
++    }
++};
++}
++}
