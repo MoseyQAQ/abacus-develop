@@ -7,6 +7,7 @@
 #ifdef __MPI
 const MPI_Datatype Parallel_Reduce::MPI_Type<int>::value = MPI_INT;
 const MPI_Datatype Parallel_Reduce::MPI_Type<double>::value = MPI_DOUBLE;
+const MPI_Datatype Parallel_Reduce::MPI_Type<long double>::value = MPI_LONG_DOUBLE;
 const MPI_Datatype Parallel_Reduce::MPI_Type<float>::value = MPI_FLOAT;
 const MPI_Datatype Parallel_Reduce::MPI_Type<std::complex<double>>::value = MPI_DOUBLE_COMPLEX;
 const MPI_Datatype Parallel_Reduce::MPI_Type<std::complex<float>>::value = MPI_C_FLOAT_COMPLEX;
@@ -108,6 +109,7 @@ template void Parallel_Reduce::reduce_all<long long>(long long*, const int);
 
 template void Parallel_Reduce::reduce_pool<float>(float&);
 template void Parallel_Reduce::reduce_pool<double>(double&);
+template void Parallel_Reduce::reduce_pool<long double>(long double&);
 template void Parallel_Reduce::reduce_pool<std::complex<double>>(std::complex<double>&);
 
 template void Parallel_Reduce::reduce_pool<int>(int*, const int);

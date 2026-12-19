@@ -6,6 +6,7 @@
 
 #include "gtest/gtest.h"
 #include <assert.h>
+#include <cmath>
 #include <random>
 #include <time.h>
 
@@ -366,6 +367,15 @@ TEST_F(ParaReduce, ReduceDoublePool)
         float float_scalar = float_local;
         Parallel_Reduce::reduce_pool(float_scalar);
         EXPECT_FLOAT_EQ(float_scalar, float_expected);
+
+        const long double offset = std::ldexp(1.0L, -55);
+        long double wide_scalar = 1.0L;
+        if (mpiContext.rank_in_pool == 0)
+        {
+            wide_scalar += offset;
+        }
+        Parallel_Reduce::reduce_pool(wide_scalar);
+        EXPECT_EQ(wide_scalar, mpiContext.nproc_in_pool + offset);
 
         int int_array[2] = {mpiContext.rank_in_pool + 1, 2 * (mpiContext.rank_in_pool + 1)};
         Parallel_Reduce::reduce_pool(int_array, 2);
