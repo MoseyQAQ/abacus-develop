@@ -53,7 +53,7 @@
 +{
 +    HseProbe::Scope watch("set_V");
  #ifdef RI_DIRECT_GEOMETRY
-         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V, fixed_relax))
  #endif
          {
              this->exx_lri.set_Vs(Vs, this->info.V_threshold);
@@ -98,7 +98,7 @@
 +{
 +    HseProbe::Scope watch("set_C");
  #ifdef RI_DIRECT_GEOMETRY
-     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
+     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C, fixed_relax))
  #endif
      {
          this->exx_lri.set_Cs(Cs, this->info.C_threshold);

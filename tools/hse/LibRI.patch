@@ -2884,7 +2884,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,343 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -3068,7 +3068,7 @@
 +}
 +
 +template<class Exchange, class Other>
-+bool install(Exchange&, const Other&, double, Kind) { return false; }
++bool install(Exchange&, const Other&, double, Kind, bool = false) { return false; }
 +
 +// Only for the dedicated split KS exchange. Drop every non-owning view
 +// before either collective destructor, including spin-dependent D and H.
@@ -3101,7 +3101,7 @@
 +// Input has already passed the ABACUS prefilter for distinct images.
 +// No state is committed until all ranks accept the layout and data.
 +template<class Exchange>
-+bool install(Exchange& exx, const Map& local, double threshold, Kind kind)
++bool install(Exchange& exx, const Map& local, double threshold, Kind kind, bool require_shared = false)
 +{
 +    const MPI_Comm comm = exx.mpi_comm;
 +    const int ranks = MPI_Wrapper::mpi_get_size(comm);
@@ -3203,6 +3203,8 @@
 +    }
 +    else
 +    {
++        if (require_shared && count)
++            throw std::runtime_error("LibRI shared geometry unavailable, refusing private relaxation copies");
 +        // Retain the original private broadcast if a node window is unavailable.
 +        Map broadcast;
 +        for (const auto& b : blocks)

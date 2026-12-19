@@ -133,15 +133,7 @@ template <typename T, typename Tdata>
 bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bool want_stress)
 {
 #ifdef RI_GPU_SPARSE_EXX_H
-    if (!this->flag_finish.init || !this->flag_finish.ions || !this->flag_finish.elec)
-    {
-        return false;
-    }
     const size_t channels = this->get_Hexxs().size();
-    if (channels != 1 && channels != 2)
-    {
-        return false;
-    }
     RI::Exx<int, int, 3, Tdata>& exchange = this->exx_ptr->get();
     const bool distributed = RI::MPI_Wrapper::mpi_get_size(exchange.mpi_comm) > 1;
     // 所有进程先核对需要的导数包，避免一端缺键时另一端已进入集合调用。
@@ -151,7 +143,11 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bo
         const auto it = pool.find(key);
         return it != pool.end() && (!distributed || it->second.local_derivative);
     };
-    int ready = exchange.lri.cal_mode == RI::LRI_Cal_Mode::GPU && !exchange.flag_save_result.dHs &&
+    const auto geometry = pool.find("Cs_");
+    const bool split = geometry != pool.end() && geometry->second.split_centres;
+    int ready = this->flag_finish.init && this->flag_finish.ions && this->flag_finish.elec &&
+                (channels == 1 || channels == 2) && pool.count("Cs_") && pool.count("Vs_") &&
+                exchange.lri.cal_mode == RI::LRI_Cal_Mode::GPU && !exchange.flag_save_result.dHs &&
                 exchange.flag_finish.dCs && exchange.flag_finish.dVs &&
                 typeid(*exchange.lri.filter_atom) == typeid(RI::Filter_Atom<TA, TAC>) &&
                 typeid(*exchange.lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA, int, 3, Tdata>);
@@ -179,7 +175,14 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bo
     }
     if (distributed)
     {
-        RI::MPI_Wrapper::mpi_allreduce(ready, MPI_MIN, exchange.mpi_comm);
+        const int mode = 2 * int(channels) + int(want_stress);
+        int states[] = {!ready, split, !split, mode, -mode};
+        RI::MPI_Wrapper::allreduce_in_place(states, 5, MPI_MAX, exchange.mpi_comm);
+        ready = !states[0] && states[3] == -states[4];
+        if (states[1] && (!ready || states[2]))
+        {
+            throw std::runtime_error("Incomplete distributed EXX gradients, refusing local-only fallback");
+        }
     }
     if (!ready)
     {
