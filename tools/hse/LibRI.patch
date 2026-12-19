@@ -2884,7 +2884,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,341 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -3069,6 +3069,34 @@
 +
 +template<class Exchange, class Other>
 +bool install(Exchange&, const Other&, double, Kind) { return false; }
++
++// Only for the dedicated split KS exchange. Drop every non-owning view
++// before either collective destructor, including spin-dependent D and H.
++template<class Exchange>
++void release(Exchange& exx)
++{
++    auto& pool = exx.lri.data_pool;
++    auto c = std::move(pool.at("Cs_").geometry_window);
++    auto v = std::move(pool.at("Vs_").geometry_window);
++    std::weak_ptr<MPI_Wrapper::GeometryWindow> old_c = c, old_v = v;
++    exx.Hs.clear();
++    for (auto& axis : exx.dHs) for (auto& side : axis) side.clear();
++    for (auto& axis : exx.dHRs) for (auto& side : axis) side.clear();
++    for (auto& axis : exx.force) axis.clear();
++    exx.energy = 0;
++    exx.post_2D.saves.clear();
++    exx.lri.data_ab_name.clear();
++    pool.clear();
++    exx.flag_finish = {};
++    int exclusive = c.use_count() <= 1 && v.use_count() <= 1;
++    MPI_Wrapper::mpi_allreduce(exclusive,MPI_MIN,exx.mpi_comm);
++    if (!exclusive) throw std::runtime_error("LibRI shared geometry still in use");
++    c.reset();
++    v.reset();
++    int expired = old_c.expired() && old_v.expired();
++    MPI_Wrapper::mpi_allreduce(expired,MPI_MIN,exx.mpi_comm);
++    if (!expired) throw std::runtime_error("LibRI stale geometry after release");
++}
 +
 +// Input has already passed the ABACUS prefilter for distinct images.
 +// No state is committed until all ranks accept the layout and data.

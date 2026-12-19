@@ -451,6 +451,13 @@ void Exx_LRI_Interface<T, Tdata>::exx_beforescf(
 #ifdef __MPI
     if (this->info_global.cal_exx)
     {
+        if (this->exx_ptr->release_split_geometry())
+        {
+            this->flag_finish.ions = false;
+            this->flag_finish.elec = false;
+            this->flag_finish.force = false;
+            this->flag_finish.stress = false;
+        }
         if (update_symmetry)
         {
             this->refresh_symmetry(kv, ucell, pv);
@@ -484,6 +491,7 @@ void Exx_LRI_Interface<T, Tdata>::exx_beforescf(
         }
 
         const Input_para& input = PARAM.inp;
+        fixed_relax_ = input.calculation == "relax";
         this->cal_exx_ions(ucell, input.out_ri_cv);
 
         // 单次 SCF 后续只读 LibRI 的积分块。同步清除参数缓存，保证再次进入
@@ -568,7 +576,21 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
             const elecstate::TDFieldManager* field = elec.pot->td_field_manager();
             const RI_2D_Comm::HybridDensityTime density_time = RI_2D_Comm::hybrid_density_time(istep, iter);
             const bool use_left_density = density_time == RI_2D_Comm::HybridDensityTime::Left;
-            const module_dm::DensityMatrix<T, double>& source_density = use_left_density ? *this->dm_last_step : dm;
+            const auto& current = dm.get_dmk_vec();
+            const bool resume = use_left_density && fixed_relax_;
+            if (resume)
+            {
+                int valid = converged_step_ == istep - 1 && relaxed_dmk_.size() == current.size();
+                for (size_t k = 0; valid && k < current.size(); ++k)
+                {
+                    valid = relaxed_dmk_[k].size() == current[k].size();
+                }
+                RI::MPI_Wrapper::mpi_allreduce(valid, MPI_MIN, this->exx_ptr->mpi_comm);
+                if (!valid)
+                {
+                    ModuleBase::WARNING_QUIT("Exx_LRI_Interface", "Missing or incompatible previous relaxed DM(k)");
+                }
+            }
             const ModuleBase::Vector3<double>* source_A = nullptr;
             if (field != nullptr && field->gauge() == 2)
             {
@@ -576,7 +598,12 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
             }
             const bool mix_density = true;
             const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds = this->prepare_exx_density(
-                source_density.get_dmk_vec(), ucell, kv, pv, PARAM.inp.nspin, flag_restart, source_A, mix_density);
+                resume ? relaxed_dmk_ : current, ucell, kv, pv, PARAM.inp.nspin, flag_restart, source_A, mix_density);
+            if (resume)
+            {
+                relaxed_dmk_.clear();
+                converged_step_ = -1;
+            }
             if (this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                 { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
             else
@@ -648,8 +675,6 @@ void Exx_LRI_Interface<T, Tdata>::exx_iter_finish(const K_Vectors& kv,
         {
             chgmix.close_kerker_gg0();
         }
-        // mohan update 2025-11-04
-        this->dm_last_step = dm;
         const int two_level_step_before = this->two_level_step;
         conv_esolver = this->exx_after_converge(
             ucell,
@@ -662,6 +687,12 @@ void Exx_LRI_Interface<T, Tdata>::exx_iter_finish(const K_Vectors& kv,
             istep,
             elec.f_en.etot,
             scf_ene_thr, elec.pot->td_field_manager());
+
+        if (conv_esolver && fixed_relax_)
+        {
+            relaxed_dmk_ = dm->get_dmk_vec();
+            converged_step_ = istep;
+        }
 
         // On the 0->1 transition, exx_after_converge switches the XC functional (PBE->hybrid), 
         // but v_eff was already set for this (converged) iteration under the OLD functional. 

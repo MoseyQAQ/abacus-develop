@@ -202,7 +202,10 @@ public:
     /// >0: not the first outer loop. contributeHk will do enerything normally.
     int two_level_step = 0;
     double etot_last_outer_loop = 0.0;
-    module_dm::DensityMatrix<T, double>* dm_last_step;
+    // 固定晶胞优化只保留上一次收敛的 DM(k)，不持有 KS 求解器的裸指针。
+    bool fixed_relax_ = false;
+    int converged_step_ = -1;
+    std::vector<std::vector<T>> relaxed_dmk_;
 
     size_t hybrid_step() const { return hybrid_step_; }
     void set_hybrid_step(size_t s) { hybrid_step_ = s; }
