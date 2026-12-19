@@ -111,13 +111,14 @@
  		const std::vector<TA>  list_Aa01_Da = LRI_Cal_Aux::filter_list_map( this->parallel->list_A[Label_Tools::to_Aab_Aab(label)].a01, data_wrapper(Label::ab::a).Ds_ab );
 --- a/include/RI/ri/gpu/Sparse_Exx.h
 +++ b/include/RI/ri/gpu/Sparse_Exx.h
-@@ -0,0 +1,1368 @@
+@@ -0,0 +1,1519 @@
 +#ifndef RI_GPU_SPARSE_EXX_H
 +#define RI_GPU_SPARSE_EXX_H
 +
 +#include <algorithm>
 +#include <cmath>
 +#include <cstring>
++#include <limits>
 +#include <type_traits>
 +#include <typeinfo>
 +#ifdef __CUDA
@@ -174,6 +175,38 @@
 +    }
 +};
 +
++// The DDLA queue is short-lived. Own the static allocation independently,
++// and retain only the offsets of immutable, window-backed host blocks.
++template<class T>
++struct ResidentBlocks
++{
++    int device = -1;
++    T* base = nullptr;
++    std::size_t bytes = 0;
++    std::unordered_map<const T*,std::size_t> offsets;
++
++    ResidentBlocks() = default;
++    ResidentBlocks(const ResidentBlocks&) = delete;
++    ResidentBlocks& operator=(const ResidentBlocks&) = delete;
++    ~ResidentBlocks()
++    {
++#ifdef __CUDA
++        if (!base) return;
++        int previous = -1;
++        if (cudaGetDevice(&previous) != cudaSuccess) return;
++        if (previous != device && cudaSetDevice(device) != cudaSuccess) return;
++        cudaFree(base);
++        if (previous != device) cudaSetDevice(previous);
++#endif
++    }
++
++    T* find(const T* host) const
++    {
++        const auto it = offsets.find(host);
++        return it == offsets.end() ? nullptr : base + it->second;
++    }
++};
++
 +// One queue, one copy of each input tensor, regardless of how many products use it.
 +// The source tensors stay alive throughout the call. Pack in bounded host chunks.
 +template<class T>
@@ -186,9 +219,19 @@
 +    GPU_Backend::Queue queue;
 +    T* device = nullptr;
 +    const TensorBuffer* parent;
++    const ResidentBlocks<T>* coefficients;
++    const ResidentBlocks<T>* interaction;
++
++    T* cached(const T* host) const
++    {
++        if (coefficients)
++            if (T* p = coefficients->find(host)) return p;
++        return interaction ? interaction->find(host) : nullptr;
++    }
 +public:
-+    explicit TensorBuffer(GPU_Backend::Queue q, const TensorBuffer* shared = nullptr)
-+        : queue(q), parent(shared) {}
++    explicit TensorBuffer(GPU_Backend::Queue q, const TensorBuffer* shared = nullptr,
++                          const ResidentBlocks<T>* c = nullptr, const ResidentBlocks<T>* v = nullptr)
++        : queue(q), parent(shared), coefficients(c), interaction(v) {}
 +    std::size_t bytes() const { return count * sizeof(T); }
 +    TensorBuffer(const TensorBuffer&) = delete;
 +    TensorBuffer& operator=(const TensorBuffer&) = delete;
@@ -201,7 +244,7 @@
 +            for (const auto& block : row.second)
 +            {
 +                const Mat& t = block.second;
-+                if (!t.empty() && offsets.emplace(t.read_ptr(), count).second)
++                if (!t.empty() && !cached(t.read_ptr()) && offsets.emplace(t.read_ptr(), count).second)
 +                {
 +                    tensors.push_back(&t);
 +                    count += t.shape.get_shape_all();
@@ -219,6 +262,32 @@
 +    {
 +        if (!count) return;
 +        GPU_Backend::allocate(&device, count, queue);
++        transfer(stage,device);
++    }
++
++#ifdef __CUDA
++    std::shared_ptr<ResidentBlocks<T>> persist(UploadStage& stage, int ordinal)
++    {
++        auto blocks = std::make_shared<ResidentBlocks<T>>();
++        blocks->device = ordinal;
++        blocks->bytes = bytes();
++        if (!count) return blocks;
++        if (ExxTiles::available_memory() < bytes()) ExxTiles::trim_pool();
++        const cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&blocks->base),bytes());
++        if (status == cudaErrorMemoryAllocation)
++        {
++            cudaGetLastError();
++            return {};
++        }
++        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
++        transfer(stage,blocks->base);
++        blocks->offsets = std::move(offsets);
++        return blocks;
++    }
++#endif
++
++    void transfer(UploadStage& stage, T* device)
++    {
 +        T* pinned = static_cast<T*>(stage.acquire(bytes()));
 +        if (pinned)
 +        {
@@ -271,18 +340,90 @@
 +
 +    T* operator()(const Mat& t) const
 +    {
-+        if (!parent) return device + offsets.at(t.read_ptr());
-+        const auto it = offsets.find(t.read_ptr());
++        const T* host = t.read_ptr();
++        if (T* p = cached(host)) return p;
++        if (!parent) return device + offsets.at(host);
++        const auto it = offsets.find(host);
 +        return it == offsets.end() ? (*parent)(t) : device + it->second;
 +    }
 +};
++
++// Only C/Ct and V on the owning rank are immutable. D is rebuilt and
++// budgeted afresh on every call, including the second spin channel.
++template<class Blocks>
++std::size_t block_bytes(const Blocks& blocks)
++{
++    std::size_t bytes = 0;
++    for (const auto& row : blocks)
++        for (const auto& item : row.second)
++            bytes += item.second.storage_size()*sizeof(*item.second.read_ptr());
++    return bytes;
++}
++
++template<class Pack, class Blocks>
++void prepare_geometry(Pack& cp, Pack& vp, const Blocks& local_v, const Blocks& d,
++                      GPU_Backend::Queue queue, std::size_t limit = std::numeric_limits<std::size_t>::max())
++{
++#ifdef __CUDA
++    using T = typename Pack::Tdata_real;
++    int device = -1;
++    if (!cp.split_centres || !cp.geometry_window || !vp.geometry_window ||
++        cudaGetDevice(&device) != cudaSuccess ||
++        (cp.resident && cp.resident->device != device) ||
++        (vp.resident && vp.resident->device != device))
++    {
++        cp.resident.reset();
++        vp.resident.reset();
++        return;
++    }
++    // Keep 4 GiB beyond the screened density for panels, products,
++    // the output accumulator and headroom. Never pin just C if keeping
++    // it during the full Ct pass would consume that reserve.
++    const std::size_t reserve = (4ul << 30) + block_bytes(d);
++    const std::size_t held_c = cp.resident ? cp.resident->bytes : 0;
++    const std::size_t held_v = vp.resident ? vp.resident->bytes : 0;
++    const std::size_t available = std::min(limit,ExxTiles::workspace_memory()+held_c+held_v);
++    const std::size_t c_bytes = held_c ? held_c/2 : block_bytes(cp.real_blocks);
++    const std::size_t v_bytes = vp.resident ? held_v : block_bytes(local_v);
++    if (available < reserve+c_bytes+v_bytes)
++    {
++        cp.resident.reset();
++        vp.resident.reset();
++        return;
++    }
++    const bool both = available >= reserve+2*c_bytes+v_bytes;
++    if (!both) cp.resident.reset();
++    if (vp.resident && (!both || cp.resident)) return;
++
++    UploadStage stage;
++    if (!vp.resident)
++    {
++        TensorBuffer<T> v(queue);
++        v.append(local_v);
++        vp.resident = v.persist(stage,device);
++        if (!vp.resident)
++        {
++            cp.resident.reset();
++            return;
++        }
++    }
++    if (both && !cp.resident)
++    {
++        TensorBuffer<T> coefficients(queue);
++        coefficients.append(cp.real_blocks);
++        coefficients.append(cp.real_transpose);
++        cp.resident = coefficients.persist(stage,device);
++    }
++#endif
++}
 +
 +// Keep one orientation of C resident. For crossed terms only the current
 +// left centres need the other orientation. Never split an individual sum.
 +template<class T, class Blocks, class First, class Cross, class Last>
 +void with_orientations(GPU_Backend::Queue queue, const Blocks& c, const Blocks& ct,
 +                       const Blocks& support, std::initializer_list<const Blocks*> shared,
-+                       First first, Cross cross, Last last)
++                       First first, Cross cross, Last last,
++                       const ResidentBlocks<T>* coefficients = nullptr, const ResidentBlocks<T>* interaction = nullptr)
 +{
 +    UploadStage stage;
 +#ifdef RI_TEST_EXX_STREAM
@@ -293,13 +434,13 @@
 +    constexpr std::size_t row_limit = 512ul << 20;
 +#endif
 +    {
-+        TensorBuffer<T> data(queue);
-+        data.append(c);
++        TensorBuffer<T> data(queue,nullptr,coefficients,interaction);
++        if (!coefficients) data.append(c);
 +        const std::size_t c_bytes = data.bytes();
 +        for (const auto* blocks : shared) data.append(*blocks);
-+        if (data.bytes() + c_bytes <= resident_limit)
++        if (coefficients || data.bytes() + c_bytes <= resident_limit)
 +        {
-+            data.append(ct);
++            if (!coefficients) data.append(ct);
 +            data.upload(stage);
 +            first(data);
 +            Blocks rows;
@@ -338,7 +479,7 @@
 +    GPU_Backend::sync(queue);
 +    ExxTiles::trim_pool();
 +#endif
-+    TensorBuffer<T> data(queue);
++    TensorBuffer<T> data(queue,nullptr,nullptr,interaction);
 +    data.append(ct);
 +    for (const auto* blocks : shared) data.append(*blocks);
 +    data.upload(stage);
@@ -447,12 +588,13 @@
 +        PanelSum& operator=(const PanelSum&) = delete;
 +        ~PanelSum() { GPU_Backend::free(values,queue); }
 +
-+        bool ready()
++        bool ready(bool reuse_pool = false)
 +        {
 +            if (attempted || touched.empty()) return values != nullptr;
 +            attempted = true;
 +            const std::size_t count = orbitals*orbitals*cells;
-+            if (ExxTiles::available_memory() < count*sizeof(T) + (2ul << 30)) return false;
++            const std::size_t available = reuse_pool ? ExxTiles::workspace_memory() : ExxTiles::available_memory();
++            if (available < count*sizeof(T) + (2ul << 30)) return false;
 +            GPU_Backend::allocate(&values, count, queue);
 +            GPU_Backend::memset(values,0,count*sizeof(T),queue);
 +            return true;
@@ -1377,7 +1519,13 @@
 +#endif
 +    const bool real = shared && unpack_real(D,d) && (!c.empty() || unpack_real(C,local_c)) &&
 +                      geometry_blocks(wrapper(Block::a0b0),v);
-+    if (!agree_exx(real,cp.split_centres,comm)) return false;
++    auto& vp = wrapper(Block::a0b0);
++    if (!agree_exx(real,cp.split_centres,comm))
++    {
++        cp.resident.reset();
++        vp.resident.reset();
++        return false;
++    }
 +    const bool paired = symmetric_exx<Real>(c,{&v,&d},period,cp.split_centres,comm);
 +#ifdef RI_TEST_EXX_STREAM
 +    used_cross_pair() = paired;
@@ -1398,6 +1546,7 @@
 +    auto& ct = cp.real_blocks.empty() ? local : cp.real_transpose;
 +    if (ct.empty()) ct = LRI_Cal_Aux::cal_Ds_transpose(c);
 +    using Buffer = TensorBuffer<Real>;
++    prepare_geometry(cp,vp,v,d,queue);
 +    with_orientations<Real>(queue, c, ct, v, {&v, &d},
 +        [&](const Buffer& data) {
 +            Engine first{period, queue, data, c, c, v, d, h, Real(1)};
@@ -1405,6 +1554,8 @@
 +            // Only the first diagonal produces large overlapping outputs.
 +            // Release its accumulator before staging any transposed rows.
 +            typename Engine::PanelSum sum(queue,period,c);
++            // Budget the accumulator before the first large temporary exists.
++            if (cp.resident) sum.ready(true);
 +            first.sum = &sum;
 +#endif
 +            first.diagonal(true);
@@ -1421,7 +1572,7 @@
 +        },
 +        [&](const Buffer& data) {
 +            Engine{period, queue, data, ct, ct, v, d, h, Real(1)}.diagonal(false, cp.diagonal_columns);
-+        });
++        },cp.resident.get(),vp.resident.get());
 +    if (real_result)
 +    {
 +        *real_result = std::move(h);
@@ -1705,7 +1856,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,324 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -2001,6 +2152,9 @@
 +        using Real = Global_Func::To_Real_t<T>;
 +        auto& cp = exx.lri.data_pool.at("Cs_"+names[0]);
 +        auto& vp = exx.lri.data_pool.at("Vs_"+names[1]);
++        // The gradient uses complete V, and has a larger workspace peak.
++        cp.resident.reset();
++        vp.resident.reset();
 +        const auto& X = exx.lri.data_pool.at("Ds_"+names[2]).Ds_ab;
 +        const auto& Y = exx.post_2D.saves.at("Ds_"+names[2]);
 +        if (!std::is_same<T,Real>::value)
@@ -2039,11 +2193,12 @@
  #include <vector>
  #include <map>
  #include <set>
-@@ -16,6 +19,122 @@
+@@ -16,6 +19,123 @@
  namespace RI
  {
  
 +namespace MPI_Wrapper { class GeometryWindow; }
++namespace GPU_Data { template<class T> struct ResidentBlocks; }
 +
 +// Read immutable input rows in parallel. Publish only complete, nonempty
 +// rows in key order. A rejected conversion leaves the destination untouched.
@@ -2162,7 +2317,7 @@
  template<typename TA, typename TC, typename Tdata>
  struct Data_Pack
  {
-@@ -24,6 +143,90 @@
+@@ -24,6 +144,92 @@
  
  	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_ab;					// Ds_ab[A0][{A1,C1}]
  	std::vector<std::set<TA>> index_Ds_ab;								// index_Ds_ab[0]=A1
@@ -2181,6 +2336,7 @@
 +    using DerivativeCache = std::map<const Tdata*, RealTensor>;
 +    // The window belongs to the collective pack, not to individual row copies.
 +    std::shared_ptr<MPI_Wrapper::GeometryWindow> geometry_window;
++    std::shared_ptr<GPU_Data::ResidentBlocks<Tdata_real>> resident;
 +    std::map<TA, std::map<TAC, RealTensor>> real_blocks;
 +
 +    decltype(real_blocks) real_transpose;
@@ -2228,6 +2384,7 @@
 +
 +    void materialize_blocks()
 +    {
++        resident.reset();
 +        real_transpose.clear();
 +        diagonal_columns = {};
 +        for (const auto& row : real_blocks)
@@ -2253,7 +2410,7 @@
  };
  
  
-@@ -40,8 +243,19 @@
+@@ -40,8 +246,19 @@
  		return this->data_pool.at( this->data_ab_name.at(label) );
  	}
  
@@ -2330,7 +2487,7 @@
  
  	const std::string save_name =
  		save_name_in!="default"
-@@ -68,6 +84,13 @@
+@@ -68,6 +84,14 @@
  	for(const Label::ab &label : label_list)
  		this->data_ab_name[label] = save_name;
  
@@ -2339,12 +2496,13 @@
 +    this->data_pool[save_name].stress_weights.clear();
 +	this->data_pool[save_name].real_blocks.clear();
 +	this->data_pool[save_name].real_transpose.clear();
++    this->data_pool[save_name].resident.reset();
 +    this->data_pool[save_name].geometry_window.reset();
 +    this->data_pool[save_name].diagonal_columns = {};
  	this->data_pool[save_name].Ds_ab = std::move(Ds_new);
  
  	this->data_pool[save_name].index_Ds_ab = RI_Tools::get_index(this->data_pool[save_name].Ds_ab);
-@@ -80,4 +103,4 @@
+@@ -80,4 +104,4 @@
  	this->data_pool.erase(save_name);
  }
  

@@ -448,6 +448,31 @@ void check_many_centres(int rank, int ranks)
         !(std::abs(cpu.energy-gpu.energy) <= 1e-11))
         throw std::runtime_error("Multi-centre energy mismatch");
     const double error = require_same_blocks(cpu.Hs,output,1e-11);
+    auto& cp = gpu.lri.data_pool.at("Cs_");
+    auto& vp = gpu.lri.data_pool.at("Vs_");
+    if (!cp.resident || !vp.resident) throw std::runtime_error("Missing static EXX blocks");
+    std::weak_ptr<RI::GPU_Data::ResidentBlocks<double>> cached_c = cp.resident;
+    std::weak_ptr<RI::GPU_Data::ResidentBlocks<double>> cached_v = vp.resident;
+    const auto repeat = [&]() {
+        output.clear();
+        if (!exx_real::deliver(gpu,"",std::make_tuple(all,all),output))
+            throw std::runtime_error("Resident EXX fallback");
+        require_same_blocks(cpu.Hs,output,1e-11);
+    };
+    repeat();
+    if (cached_c.expired() || cached_v.expired()) throw std::runtime_error("Static EXX cache missed");
+    {
+        RI::GPU_Backend::Context context(gpu.mpi_comm);
+        RI::GPU_Data::prepare_geometry(cp,vp,vp.real_blocks,cp.real_blocks,context.queue(),0);
+        if (!cached_c.expired() || !cached_v.expired()) throw std::runtime_error("EXX budget ignored");
+    }
+    repeat();
+    cached_c = cp.resident;
+    cached_v = vp.resident;
+    if (!RI::GeometryRows::install(gpu,local(c),0,Kind::C) ||
+        !RI::GeometryRows::install(gpu,local(v),0,Kind::V) ||
+        !cached_c.expired() || !cached_v.expired())
+        throw std::runtime_error("Resident geometry survived replacement");
     if (!rank) std::cout << "ranks=" << ranks << " nat=" << nat << " H_error=" << error << std::endl;
 }
 
@@ -1038,6 +1063,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         if (!rank) y += 0.05;
         const std::array<std::string,5> names{"","","1","",""};
         RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,true}.evaluate(true,true);
+        if (exx.lri.data_pool.at("Cs_").resident || exx.lri.data_pool.at("Vs_").resident)
+            throw std::runtime_error("Gradient retained local H geometry");
         if (RI::GPU_Data::used_gradient_pair()) throw std::runtime_error("Asymmetric spin Y accepted");
         y = original_y;
         run("0",up);
@@ -1045,6 +1072,8 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         // 虚部只来自进程 0 的 ↓ 输入。复数回退会展开共享几何。
         install("1",complex_down);
         run("1",complex_down);
+        if (exx.lri.data_pool.at("Cs_").resident || exx.lri.data_pool.at("Vs_").resident)
+            throw std::runtime_error("Complex channel retained real geometry");
         if (!exx.lri.data_pool.at("Cs_").real_transpose.empty())
             throw std::runtime_error("Stale transpose after complex spin");
         run("0",up);

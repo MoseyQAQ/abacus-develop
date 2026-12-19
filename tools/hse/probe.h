@@ -256,7 +256,7 @@ void adjoint(const char* name, const Blocks& x, const Blocks& y, const Period& p
                 }
                 for (std::size_t i=0; i<a.shape[0]; ++i)
                     for (std::size_t j=0; j<a.shape[1]; ++j)
-                        diff.add(a.ptr()[i*a.shape[1]+j],std::conj(b.ptr()[j*a.shape[0]+i]),row.first,block.first);
+                        diff.add(a.read_ptr()[i*a.shape[1]+j],std::conj(b.read_ptr()[j*a.shape[0]+i]),row.first,block.first);
             }
     }
     diff.print(name);

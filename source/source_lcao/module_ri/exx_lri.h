@@ -153,7 +153,16 @@ public:
 
     int abfs_Lmax() const { return abfs_Lmax_; }
     const Exx_Info_RI& get_info_ri() const { return info; }
-    void finish_cuda_pool() { cuda_pool_.release(true); }
+    void finish_cuda_pool()
+    {
+#ifdef RI_DIRECT_GEOMETRY
+        for (auto& entry : this->exx_lri.lri.data_pool)
+        {
+            entry.second.resident.reset();
+        }
+#endif
+        cuda_pool_.release(true);
+    }
     const std::array<int, 3>& hybrid_images_period() const { return hybrid_images_period_; }
 
 private:
