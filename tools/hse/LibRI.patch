@@ -1888,7 +1888,7 @@
 +}
 --- a/include/RI/physics/Exx_Gradient.h
 +++ b/include/RI/physics/Exx_Gradient.h
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,333 @@
 +#pragma once
 +#define RI_COMPACT_STRESS
 +
@@ -2149,7 +2149,10 @@
 +            if (v_support.count(row.first)) v_steps += 1 + force;
 +        }
 +        const char* label = force && stress ? "Force/Stress" : (force ? "Force" : "Stress");
-+        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
++        if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1)
++        {
++            label = force && stress ? "Force/Stress (rank 0)" : (force ? "Force (rank 0)" : "Stress (rank 0)");
++        }
 +        ExxProgress progress(label, c_passes * c_support.size() + v_steps,
 +                             MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 +        coefficients(false, dc, c_support, progress);
@@ -2203,7 +2206,7 @@
 +                              geometry_blocks(cp,c) && geometry_blocks(vp,v);
 +            if (agree_exx(real,cp.split_centres,exx.mpi_comm))
 +            {
-+                const bool reuse = forces && strains &&
++                const bool reuse = forces &&
 +                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
 +#ifdef RI_TEST_EXX_STREAM
 +                used_gradient_pair() = reuse;
@@ -2881,7 +2884,7 @@
 +#endif
 --- a/include/RI/comm/Geometry_Rows.h
 +++ b/include/RI/comm/Geometry_Rows.h
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,343 @@
 +#ifndef RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY_H
 +#define RI_DIRECT_GEOMETRY
@@ -3065,12 +3068,40 @@
 +}
 +
 +template<class Exchange, class Other>
-+bool install(Exchange&, const Other&, double, Kind) { return false; }
++bool install(Exchange&, const Other&, double, Kind, bool = false) { return false; }
++
++// Only for the dedicated split KS exchange. Drop every non-owning view
++// before either collective destructor, including spin-dependent D and H.
++template<class Exchange>
++void release(Exchange& exx)
++{
++    auto& pool = exx.lri.data_pool;
++    auto c = std::move(pool.at("Cs_").geometry_window);
++    auto v = std::move(pool.at("Vs_").geometry_window);
++    std::weak_ptr<MPI_Wrapper::GeometryWindow> old_c = c, old_v = v;
++    exx.Hs.clear();
++    for (auto& axis : exx.dHs) for (auto& side : axis) side.clear();
++    for (auto& axis : exx.dHRs) for (auto& side : axis) side.clear();
++    for (auto& axis : exx.force) axis.clear();
++    exx.energy = 0;
++    exx.post_2D.saves.clear();
++    exx.lri.data_ab_name.clear();
++    pool.clear();
++    exx.flag_finish = {};
++    int exclusive = c.use_count() <= 1 && v.use_count() <= 1;
++    MPI_Wrapper::mpi_allreduce(exclusive,MPI_MIN,exx.mpi_comm);
++    if (!exclusive) throw std::runtime_error("LibRI shared geometry still in use");
++    c.reset();
++    v.reset();
++    int expired = old_c.expired() && old_v.expired();
++    MPI_Wrapper::mpi_allreduce(expired,MPI_MIN,exx.mpi_comm);
++    if (!expired) throw std::runtime_error("LibRI stale geometry after release");
++}
 +
 +// Input has already passed the ABACUS prefilter for distinct images.
 +// No state is committed until all ranks accept the layout and data.
 +template<class Exchange>
-+bool install(Exchange& exx, const Map& local, double threshold, Kind kind)
++bool install(Exchange& exx, const Map& local, double threshold, Kind kind, bool require_shared = false)
 +{
 +    const MPI_Comm comm = exx.mpi_comm;
 +    const int ranks = MPI_Wrapper::mpi_get_size(comm);
@@ -3172,6 +3203,8 @@
 +    }
 +    else
 +    {
++        if (require_shared && count)
++            throw std::runtime_error("LibRI shared geometry unavailable, refusing private relaxation copies");
 +        // Retain the original private broadcast if a node window is unavailable.
 +        Map broadcast;
 +        for (const auto& b : blocks)
@@ -3253,7 +3286,7 @@
 +#include "Blas_Interface-Tensor.h"
 --- a/include/RI/comm/Geometry_Window.h
 +++ b/include/RI/comm/Geometry_Window.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,111 @@
 +#pragma once
 +
 +#include "../global/MPI_Wrapper.h"
@@ -3322,6 +3355,11 @@
 +    GeometryWindow() = default;
 +
 +public:
++#ifdef RI_TEST_EXX_STREAM
++    bool counted = false;
++    static int& creations() { static int n = 0; return n; }
++    static int& releases() { static int n = 0; return n; }
++#endif
 +    GeometryWindow(const GeometryWindow&) = delete;
 +    GeometryWindow& operator=(const GeometryWindow&) = delete;
 +
@@ -3330,6 +3368,10 @@
 +        if (!count || count > std::numeric_limits<MPI_Aint>::max()/sizeof(double)) return {};
 +        auto result = std::shared_ptr<GeometryWindow>(new GeometryWindow);
 +        if (!result->allocate(comm,count*sizeof(double))) return {};
++#ifdef RI_TEST_EXX_STREAM
++        result->counted = true;
++        ++creations();
++#endif
 +        return result;
 +    }
 +
@@ -3349,6 +3391,9 @@
 +        if (locked) MPI_Win_unlock_all(window);
 +        if (window != MPI_WIN_NULL) MPI_Win_free(&window);
 +        if (node != MPI_COMM_NULL) MPI_Comm_free(&node);
++#ifdef RI_TEST_EXX_STREAM
++        if (counted) ++releases();
++#endif
 +    }
 +};
 +}

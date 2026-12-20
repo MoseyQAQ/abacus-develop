@@ -3,6 +3,7 @@
 // 小矩阵也强制逐行上传，覆盖显存分批路径。
 #define RI_TEST_EXX_STREAM
 #include "source_lcao/module_ri/exx_tiles.h"
+#include "source_lcao/module_ri/exx_lri_detail.h"
 #include "source_hsolver/overlap_cache.h"
 #include "source_lcao/module_ri/lri_cv_tools.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
@@ -473,6 +474,42 @@ void check_many_centres(int rank, int ranks)
         !RI::GeometryRows::install(gpu,local(v),0,Kind::V) ||
         !cached_c.expired() || !cached_v.expired())
         throw std::runtime_error("Resident geometry survived replacement");
+    using Window = RI::MPI_Wrapper::GeometryWindow;
+    RI::GeometryRows::release(gpu);
+    const int created = Window::creations();
+    const int released = Window::releases();
+    Map sparse_c = c, sparse_v = v;
+    sparse_c.erase(nat - 1);
+    sparse_v.erase(nat - 1);
+    for (int cycle = 0; cycle < 20; ++cycle)
+        for (bool sparse : {false, true, false})
+        {
+            gpu.set_parallel(MPI_COMM_WORLD,atoms,lattice,period);
+            const auto& rows_c = sparse ? sparse_c : c;
+            const auto& rows_v = sparse ? sparse_v : v;
+            Map own_c, own_v;
+            for (const auto& row : rows_c)
+                if (row.first % ranks == rank)
+                {
+                    own_c.emplace(row);
+                    own_v.emplace(row.first,rows_v.at(row.first));
+                }
+            if (!RI::GeometryRows::install(gpu,own_v,0,Kind::V,true) ||
+                !RI::GeometryRows::install(gpu,own_c,0,Kind::C,true))
+                throw std::runtime_error("Repeated geometry rejected");
+            auto& pool = gpu.lri.data_pool;
+            pool.at("Cs_").split_centres = true;
+            check_views(rows_c,pool.at("Cs_"),true,true);
+            check_views(rows_v,pool.at("Vs_"),true,false);
+            std::weak_ptr<Window> old_c = pool.at("Cs_").geometry_window;
+            std::weak_ptr<Window> old_v = pool.at("Vs_").geometry_window;
+            RI::GeometryRows::release(gpu);
+            if (!old_c.expired() || !old_v.expired() || !pool.empty() || !gpu.post_2D.saves.empty())
+                throw std::runtime_error("Old geometry survived release");
+        }
+    if (Window::creations()-created != 120 || Window::releases()-released != 120)
+        throw std::runtime_error("Unbalanced shared windows");
+    if (!rank) std::cout << "geometry_cycles=20 created=120 released=120" << std::endl;
     if (!rank) std::cout << "ranks=" << ranks << " nat=" << nat << " H_error=" << error << std::endl;
 }
 
@@ -503,6 +540,10 @@ void check_geometry(Exchange& exx, int rank, const Map& c, bool real)
         auto& filter = exx.lri.filter_funcs.at(RI::Label::ab::a);
         const auto saved = filter;
         if (!rank) filter = [saved](const Tensor& t, double threshold) { return saved(t,threshold); };
+        bool refused = false;
+        try { RI::GeometryRows::install(exx,one_side,0,RI::GeometryRows::Kind::C,true); }
+        catch (const std::runtime_error&) { refused = true; }
+        if (!refused) throw std::runtime_error("Unexpected private relaxation geometry");
         if (!RI::GeometryRows::install(exx,one_side,0,RI::GeometryRows::Kind::C))
             throw std::runtime_error("Cannot broadcast owner rows");
         check_views(Map{{0,c.at(0)}},exx.lri.data_pool.at("Cs_"),false,true);
@@ -932,6 +973,57 @@ void check(bool real_geometry, bool real_density, PairCase pair = PairCase::rand
         }
     }
     const auto packed = evaluate(RI::LRI_Cal_Mode::GPU, true);
+    {
+        // 仅力路径不能依赖应力包。先移出这两组键，验证后放回同一份数据。
+        auto& pool = exx.lri.data_pool;
+        auto strain = decltype(exx.lri.data_pool){};
+        for (auto it = pool.begin(); it != pool.end(); )
+        {
+            if (it->first.find("dCRs_") == 0 || it->first.find("dVRs_") == 0)
+            {
+                strain.emplace(it->first,std::move(it->second));
+                it = pool.erase(it);
+            }
+            else ++it;
+        }
+        const auto compare_force = [&](int channels) {
+            std::array<Scalar,6> values{};
+            for (int a = 0; a < 3; ++a)
+                for (int i = 0; i < 2; ++i) values[2*a+i] = exx.force[a][i];
+            if (ranks > 1) RI::MPI_Wrapper::mpi_allreduce(values.data(),6,MPI_SUM,exx.mpi_comm);
+            double error = 0;
+            for (int a = 0; a < 3; ++a)
+                for (int i = 0; i < 2; ++i)
+                {
+                    const Scalar expected = cpu.at(cpu.size()-15+5*a+i);
+                    const double delta = std::abs(ExxLriDetail::force_factor(channels)*values[2*a+i]
+                                                  + (channels == 1 ? 4.0 : 2.0)*expected);
+                    if (!(delta <= 1e-11)) throw std::runtime_error("Force-only CPU mismatch");
+                    error = std::max(error,delta);
+                }
+            return error;
+        };
+        const std::array<std::string,5> names{};
+        if (pair == PairCase::symmetric)
+        {
+            using Kernel = RI::GPU_Data::GradientKernel<int,int,3,Scalar,double>;
+            auto& cp = pool.at("Cs_");
+            auto& vp = pool.at("Vs_");
+            Kernel::Blocks x, y;
+            if (!RI::GPU_Data::unpack_real(pool.at("Ds_").Ds_ab,x) ||
+                !RI::GPU_Data::unpack_real(exx.post_2D.saves.at("Ds_"),y))
+                throw std::runtime_error("Expected real force inputs");
+            Kernel{exx,names,true,false,cp.real_blocks,vp.real_blocks,x,y,&cp.real_transpose,false}.run();
+            compare_force(1);
+        }
+        RI::GPU_Data::ExxGradient<int,int,3,Scalar>{exx,names,false}.evaluate(true,false);
+        if (RI::GPU_Data::used_gradient_pair() != (pair == PairCase::symmetric))
+            throw std::runtime_error("Wrong force-only reuse path");
+        const double error = compare_force(1);
+        compare_force(2);
+        if (!rank) std::cout << "force_only max_error=" << error << std::endl;
+        for (auto& entry : strain) pool.emplace(entry.first,std::move(entry.second));
+    }
     if (pair == PairCase::symmetric)
     {
         // 只在进程 0 改动筛选掉的密度块。H 输入仍对称，dC 必须全员回退。

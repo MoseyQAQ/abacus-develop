@@ -169,6 +169,7 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell &ucell, const int istep, const
 {
     ModuleBase::TITLE("ESolver_KS_LCAO", "before_scf");
     ModuleBase::timer::start("ESolver_KS_LCAO", "before_scf");
+    this->have_force = false;
 
     //! 1) call before_scf() of ESolver_KS.
     // The base preparation uses this index only for initial charge output.
@@ -375,8 +376,8 @@ void ESolver_KS_LCAO<TK, TR>::after_all_runners(BaseCell &basecell)
         this->locpp.vloc, this->exx_nao, this->exx_info_, this->solvent, GlobalV::ofs_running);
 
 #ifdef __EXX
-    if (this->exx_nao.exd) this->exx_nao.exd->exx_ptr->finish_cuda_pool();
-    if (this->exx_nao.exc) this->exx_nao.exc->exx_ptr->finish_cuda_pool();
+    if (this->exx_nao.exd) this->exx_nao.exd->exx_ptr->finish_geometry();
+    if (this->exx_nao.exc) this->exx_nao.exc->exx_ptr->finish_geometry();
 #endif
     ModuleBase::timer::end("ESolver_KS_LCAO", "after_all_runners");
 }
@@ -698,6 +699,12 @@ void ESolver_KS_LCAO<TK, TR>::after_scf(UnitCell &ucell, const int istep, const 
 {
     ModuleBase::TITLE("ESolver_KS_LCAO", "after_scf");
     ModuleBase::timer::start("ESolver_KS_LCAO", "after_scf");
+#ifdef __EXX
+    if (!conv_esolver && this->exx_info_.info_global.cal_exx && this->inp_->calculation == "relax")
+    {
+        ModuleBase::WARNING_QUIT("ESolver_KS_LCAO::after_scf", "Cannot advance relaxation with unconverged EXX density");
+    }
+#endif
     overlap_cache_.clear();
     this->istep_ = istep;
 

@@ -29,6 +29,11 @@
 
 namespace ExxLriDetail
 {
+inline double force_factor(std::size_t channels)
+{
+    return channels == 1 ? -4.0 : -2.0;
+}
+
 class CudaPool
 {
   public:

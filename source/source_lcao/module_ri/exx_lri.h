@@ -153,6 +153,41 @@ public:
 
     int abfs_Lmax() const { return abfs_Lmax_; }
     const Exx_Info_RI& get_info_ri() const { return info; }
+    bool release_split_geometry()
+    {
+#ifdef RI_DIRECT_GEOMETRY
+        auto& pool = this->exx_lri.lri.data_pool;
+        const auto geometry = pool.find("Cs_");
+        if (geometry == pool.end() || !geometry->second.split_centres)
+        {
+            return false;
+        }
+#if defined(__CUDA) && defined(__GPU_RI) && defined(__DDLA_RI)
+        int synced = cudaDeviceSynchronize() == cudaSuccess;
+        RI::MPI_Wrapper::mpi_allreduce(synced, MPI_MIN, this->mpi_comm);
+        if (!synced)
+        {
+            throw std::runtime_error("EXX geometry release failed to synchronize GPU work");
+        }
+#endif
+        finish_cuda_pool();
+        Hexxs.clear();
+        Eexx = 0.0;
+        RI::GeometryRows::release(this->exx_lri);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void finish_geometry()
+    {
+        if (!release_split_geometry())
+        {
+            finish_cuda_pool();
+        }
+    }
+
     void finish_cuda_pool()
     {
 #ifdef RI_DIRECT_GEOMETRY

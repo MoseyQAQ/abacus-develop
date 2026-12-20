@@ -487,6 +487,11 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     const int ranks = RI::MPI_Wrapper::mpi_get_size(this->mpi_comm);
     const bool multi = ranks > 1;
     bool split_centres = false;
+    // cell-relax 需要更新晶格和 k 网格，保持原分配。
+    const bool fixed_relax = inp.calculation == "relax" && !inp.exx_separate_loop &&
+                             inp.init_chg == "atomic" && inp.init_wfc != "file" &&
+                             !inp.sc_mag_switch && !inp.efield_flag && !inp.gate_flag &&
+                             !inp.rpa && !inp.out_ri_cv && !inp.socket_driver && !inp.rdmft;
 #ifdef RI_COMPACT_STRESS
     // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
     // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
@@ -495,8 +500,8 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     if (RI::RealBlock::supported(ranks) && RI::MPI_Wrapper::single_node(this->mpi_comm))
     {
         int full = unique_c && unique_v && !this->info.unfold_hybrid_images &&
-                   collinear && inp.symmetry == "0" && inp.cal_force && calculate_stress &&
-                   inp.calculation == "scf" && inp.esolver_type == "ksdft" &&
+                   collinear && inp.symmetry == "0" && inp.cal_force &&
+                   (inp.calculation == "scf" || fixed_relax) && inp.esolver_type == "ksdft" &&
                    std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
                    typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>) &&
                    typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<TA,TAC>) &&
@@ -599,7 +604,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
         }
 #ifdef RI_DIRECT_GEOMETRY
-        if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+        if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V, fixed_relax))
 #endif
         {
             this->exx_lri.set_Vs(Vs, this->info.V_threshold);
@@ -694,7 +699,7 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
     }
 #ifdef RI_DIRECT_GEOMETRY
-    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
+    if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C, fixed_relax))
 #endif
     {
         this->exx_lri.set_Cs(Cs, this->info.C_threshold);

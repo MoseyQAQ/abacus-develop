@@ -104,9 +104,14 @@ The `hse` branch also provides a single-node HSE build in
 `tools/hse/build.sbatch`. Its default build applies `tools/hse/LibRI.patch`
 to the pinned LibRI source in a temporary directory. For the optimized
 centre distribution on 2, 4 or 8 GPUs, use one MPI rank per GPU and
-`symmetry 0` in a collinear SCF calculation with both forces and stress
-enabled. See `tools/hse/README.md` for the remaining eligibility checks,
-rank binding and numerical changes relative to earlier builds.
+`symmetry 0` in a collinear SCF or fixed-cell `relax` calculation with
+`cal_force 1`. Stress is optional. Fixed-cell relaxation requires
+`exx_separate_loop 0` and shared geometry windows. Variable-cell
+relaxation (`cell-relax`) keeps the original distribution. Check for
+`split_centres=1` in the EXX initialization log at each ionic step.
+See `tools/hse/README.md` for the remaining eligibility checks, rank
+binding and the measured force differences between a continued relaxation
+and an independent SCF calculation at the same coordinates.
 
 The selector applies to the LCAO Kohn-Sham exchange engine. LR and RDMFT exchange
 engines retain CPU contractions, including when LR reuses Kohn-Sham exchange

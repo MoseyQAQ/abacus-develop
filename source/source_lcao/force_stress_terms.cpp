@@ -153,10 +153,13 @@ void cal_exx_fs(const UnitCell& ucell,
         {
             std::cout << " >> NOTICE: calculating EXX force/stress, which may be time-consuming" << std::endl;
         }
-        if (calculate_force && isstress && !real_number && exx_nao.exc->try_exx_force_stress(ucell))
+        if (calculate_force && !real_number && exx_nao.exc->try_exx_force_stress(ucell, isstress))
         {
             parts.force_exx = hybrid_alpha * exx_nao.exc->get_force();
-            sparts.stress_exx = hybrid_alpha * exx_nao.exc->get_stress();
+            if (isstress)
+            {
+                sparts.stress_exx = hybrid_alpha * exx_nao.exc->get_stress();
+            }
             return;
         }
         if (calculate_force)

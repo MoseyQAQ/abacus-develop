@@ -53,7 +53,7 @@
 +{
 +    HseProbe::Scope watch("set_V");
  #ifdef RI_DIRECT_GEOMETRY
-         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V))
+         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V, fixed_relax))
  #endif
          {
              this->exx_lri.set_Vs(Vs, this->info.V_threshold);
@@ -98,7 +98,7 @@
 +{
 +    HseProbe::Scope watch("set_C");
  #ifdef RI_DIRECT_GEOMETRY
-     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C))
+     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C, fixed_relax))
  #endif
      {
          this->exx_lri.set_Cs(Cs, this->info.C_threshold);
@@ -829,8 +829,8 @@
              Projection projection{g};
              for (std::size_t n = 0; n < derivatives.size(); ++n)
              {
-@@ -261,9 +266,21 @@
-         if (MPI_Wrapper::mpi_get_size(exx.mpi_comm) > 1) label = "Force/Stress (rank 0)";
+@@ -264,9 +269,21 @@
+         }
          ExxProgress progress(label, c_passes * c_support.size() + v_steps,
                               MPI_Wrapper::mpi_get_rank(exx.mpi_comm) == 0);
 -        coefficients(false, dc, c_support, progress);
@@ -854,7 +854,7 @@
          progress.finish();
      }
  };
-@@ -312,8 +329,14 @@
+@@ -315,8 +332,14 @@
                                geometry_blocks(cp,c) && geometry_blocks(vp,v);
              if (agree_exx(real,cp.split_centres,exx.mpi_comm))
              {
@@ -864,7 +864,7 @@
 +                    HseProbe::adjoint("Dscreen.force",x,x,exx.period);
 +                    HseProbe::adjoint("Dfull.force",y,y,exx.period);
 +                }
-                 const bool reuse = forces && strains &&
+                 const bool reuse = forces &&
 -                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm);
 +                    symmetric_exx<Real>(c,{&v,&x,&y},exx.period,cp.split_centres,exx.mpi_comm) && !HseProbe::symmetry();
  #ifdef RI_TEST_EXX_STREAM
