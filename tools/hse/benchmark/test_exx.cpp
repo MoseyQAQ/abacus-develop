@@ -396,6 +396,96 @@ void check_views(const Map& expected, const Pack& pack, bool shared, bool coeffi
     require_same_blocks(expected,copy.Ds_ab);
 }
 
+// 从 LibRI 原始单 Γ 分区出发。检查四个收缩标签、重复初始化、通信集合和复数回退。
+void check_gamma_layout(int rank, int ranks)
+{
+    using Label = RI::Label::Aab_Aab;
+    using Kind = RI::GeometryRows::Kind;
+    const int nat = ranks + 1;
+    const Exchange::TC period{1,1,1};
+    const std::array<Exchange::Tatom_pos,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+    std::map<int, Exchange::Tatom_pos> atoms;
+    std::vector<int> indices;
+    std::vector<Exchange::TAC> columns;
+    Map c, v, d;
+    for (int i = 0; i < nat; ++i)
+    {
+        atoms[i] = {double(i)/nat,0,0};
+        indices.push_back(i);
+        columns.push_back({i,{0,0,0}});
+    }
+    for (int i : indices)
+        for (int j : indices)
+        {
+            Tensor t({2,2,2}), w({2,2}), x({2,2});
+            t.ptr()[0] = (i+1)/32.0;
+            t.ptr()[7] = (j+1)/64.0;
+            w.ptr()[0] = (i+j+1)/32.0;
+            w.ptr()[3] = 0.25;
+            x.ptr()[0] = Scalar(0.25,(i-j)/64.0);
+            x.ptr()[3] = 0.125;
+            c[i][columns[j]] = t;
+            v[i][columns[j]] = w;
+            d[i][columns[j]] = x;
+        }
+    Exchange gpu;
+    gpu.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
+    auto& lists = gpu.lri.parallel->list_A;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        gpu.set_parallel(MPI_COMM_WORLD,atoms,lattice,period);
+        if (RI::GeometryRows::complete(lists,nat,period) ||
+            exx_ions::select_layout(gpu.lri,indices,rank != 0,true) ||
+            RI::GeometryRows::complete(lists,nat,period))
+            throw std::runtime_error("Gamma layout survived reset or bypassed rank veto");
+        if (!exx_ions::select_layout(gpu.lri,indices,true,true) || lists.size()!=4)
+            throw std::runtime_error("Gamma layout not installed");
+        for (const auto& item : lists)
+        {
+            const auto& row = item.second;
+            const bool split_b2 = item.first == Label::a01b01_a01b01 || item.first == Label::a01b01_a2b2;
+            if (row.a01 != indices || row.a2 != columns || (split_b2 ? row.b01 : row.b2) != columns)
+                throw std::runtime_error("Missing Gamma receive keys");
+            std::vector<int> counts(nat);
+            for (const auto& key : (split_b2 ? row.b2 : row.b01)) ++counts.at(key.first);
+            RI::MPI_Wrapper::mpi_allreduce(counts.data(),nat,MPI_SUM,MPI_COMM_WORLD);
+            for (int count : counts)
+                if (count != 1) throw std::runtime_error("Overlapping or missing Gamma column");
+        }
+    }
+    const auto local = [&](const Map& blocks) {
+        Map result;
+        for (int i = rank; i < nat; i += ranks) result[i] = blocks.at(i);
+        return result;
+    };
+    using Block = RI::Label::ab;
+    require_same_blocks(c,gpu.lri.parallel->comm_tensors_map2({Block::a,Block::b},local(c)));
+    require_same_blocks(v,gpu.lri.parallel->comm_tensors_map2({Block::a0b0},local(v)));
+    if (!RI::GeometryRows::install(gpu,local(c),0,Kind::C) || !RI::GeometryRows::install(gpu,local(v),0,Kind::V))
+        throw std::runtime_error("Gamma geometry rejected");
+    gpu.lri.data_pool.at("Cs_").split_centres = true;
+    gpu.set_Ds(local(d),0);
+    require_same_blocks(d,gpu.post_2D.saves.at("Ds_"));
+    require_same_blocks(d,gpu.lri.data_pool.at("Ds_").Ds_ab);
+    const std::set<int> all(indices.begin(),indices.end());
+    Map out;
+    if (exx_real::deliver(gpu,"",std::make_tuple(all,all),out))
+        throw std::runtime_error("Complex Gamma density accepted as real");
+    gpu.cal_Hs({"","",""});
+    out = RI::Communicate_Tensors_Map_Judge::comm_map2_first(gpu.mpi_comm,gpu.Hs,all,all);
+    Exchange cpu;
+    cpu.set_parallel(MPI_COMM_SELF,atoms,lattice,period);
+    cpu.lri.cal_mode = RI::LRI_Cal_Mode::CPU;
+    cpu.set_Cs(c,0);
+    cpu.set_Vs(v,0);
+    cpu.set_Ds(d,0);
+    cpu.cal_Hs({"","",""});
+    const double error = require_same_blocks(cpu.Hs,out,1e-11);
+    if (!(std::abs(cpu.energy-gpu.energy)<=1e-11)) throw std::runtime_error("Gamma energy mismatch");
+    RI::GeometryRows::release(gpu);
+    if (!rank) std::cout << "Gamma complex ranks=" << ranks << " H_error=" << error << std::endl;
+}
+
 // 每个进程至少两个中心，首进程多一个。对照串行 CPU，核查多轮广播及本地 H 的归约。
 void check_many_centres(int rank, int ranks)
 {
@@ -1311,6 +1401,41 @@ void check_spin_mesh()
     expect(1,1,0);
 }
 
+void check_full_invariant_mesh()
+{
+    using RI_2D_Comm::detail::full_invariant_mesh;
+    using Vector = ModuleBase::Vector3<double>;
+    std::vector<Scalar> a(4, Scalar(0.2, 4.9e-13));
+    std::vector<Scalar> b = a;
+    const Vector gamma(0,0,0);
+    const auto check_gamma = [&]() {
+        return full_invariant_mesh<Scalar>(2, 1, {0,1}, {gamma,gamma}, {1,1}, {&a,&b});
+    };
+    if (!check_gamma()) throw std::runtime_error("Collinear Gamma mesh rejected");
+    b[0] = Scalar(0.25, 1.01e-12);
+    if (check_gamma()) throw std::runtime_error("Complex second channel accepted");
+    b[0] = Scalar(0.25, std::numeric_limits<double>::quiet_NaN());
+    if (check_gamma()) throw std::runtime_error("Nonfinite density accepted");
+
+    std::vector<Vector> points;
+    for (int i = 0; i < 8; ++i)
+    {
+        points.emplace_back(0.5 * (i & 1), -0.5 * ((i >> 1) & 1), 0.5 * (i >> 2));
+    }
+    const std::vector<int> spin(8, 0);
+    std::vector<double> weights(8, 0.25);
+    std::vector<const std::vector<Scalar>*> matrices(8, &a);
+    const auto check_cube = [&]() { return full_invariant_mesh(1, 8, spin, points, weights, matrices); };
+    if (!check_cube()) throw std::runtime_error("Invariant 2x2x2 mesh rejected");
+    weights[2] = 0.5;
+    if (check_cube()) throw std::runtime_error("Invalid singleton weight accepted");
+    weights[2] = 0.25;
+    points[7] = Vector(0.5,0.5,0.25);
+    if (check_cube()) throw std::runtime_error("Non-invariant point accepted");
+    points[7] = Vector(-0.5,0,0);
+    if (check_cube()) throw std::runtime_error("Duplicate point accepted");
+}
+
 void check_time_reversal()
 {
     using RI_2D_Comm::detail::real_at_invariant_k;
@@ -1552,6 +1677,7 @@ int main(int argc, char **argv)
         check_screening();
         check_local_exchange();
         check_time_reversal();
+        check_full_invariant_mesh();
         check_spin_mesh();
         for (int count : {2,4,8}) check_overlap_cache(count);
         check_tiles(1);
@@ -1563,6 +1689,7 @@ int main(int argc, char **argv)
     {
         const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
         check_hamiltonian(rank,ranks);
+        if (ranks >= 4) check_gamma_layout(rank,ranks);
         check_many_centres(rank,ranks);
     }
     check_periodic_fold();

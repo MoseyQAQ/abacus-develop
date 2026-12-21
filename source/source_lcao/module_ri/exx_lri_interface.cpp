@@ -189,6 +189,18 @@ bool Exx_LRI_Interface<T, Tdata>::try_exx_force_stress(const UnitCell &ucell, bo
         return false;
     }
     ModuleBase::timer::start("Exx_LRI_Interface", "try_exx_force_stress");
+#ifdef __CUDA
+    // 梯度阶段会释放常驻块，此时核对最后一个电子步实际保留数据的进程数。
+    if (split)
+    {
+        int resident[] = {int(bool(geometry->second.resident)), int(bool(pool.at("Vs_").resident))};
+        RI::MPI_Wrapper::mpi_reduce(resident, 2, MPI_SUM, 0, exchange.mpi_comm);
+        if (RI::MPI_Wrapper::mpi_get_rank(exchange.mpi_comm) == 0)
+        {
+            std::cout << " EXX resident ranks C_Ct=" << resident[0] << " V=" << resident[1] << std::endl;
+        }
+    }
+#endif
     this->get_force().create(ucell.nat, 3);
     if (want_stress)
     {
@@ -355,8 +367,33 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
         if (matrices.size() == static_cast<size_t>(mesh.get_nks()) &&
             (nspin == 1 || (mesh.get_spin_mult() == 2 && mesh.is_uniform_mp())))
         {
-            real_density = RI_2D_Comm::detail::time_reversal_density(
-                nspin, mesh.get_nkstot_nospin(), mesh.isk, mesh.kvec_d, mesh.wk, matrices);
+            const int full = mesh.get_nkstot_nospin();
+            const auto& inp = PARAM.inp;
+            if (mesh.get_nks() < nspin * full)
+            {
+                real_density = RI_2D_Comm::detail::time_reversal_density(
+                    nspin, full, mesh.isk, mesh.kvec_d, mesh.wk, matrices);
+            }
+            else if (inp.symmetry == "0" && inp.esolver_type == "ksdft" && !inp.noncolin && !inp.lspinorb
+                     && !inp.efield_flag && !inp.dip_cor_flag && !inp.gate_flag && !inp.td_vext && !inp.sc_mag_switch
+                     && mesh.is_uniform_mp() && mesh.get_spin_mult() == nspin
+                     && RI_2D_Comm::detail::full_invariant_mesh(nspin, full, mesh.isk, mesh.kvec_d, mesh.wk, matrices))
+            {
+                // 先逐块验证 D(R)，再由所有进程共同决定是否清理，验证期间不修改数据。
+                bool valid = true;
+                for (const auto& channel : density)
+                {
+                    for (const auto& row : channel)
+                    {
+                        for (const auto& entry : row.second)
+                        {
+                            const auto& block = entry.second;
+                            valid = valid && RI_2D_Comm::detail::roundoff_real(block.read_ptr(), block.storage_size());
+                        }
+                    }
+                }
+                real_density = {valid, valid};
+            }
         }
         if (!single)
         {

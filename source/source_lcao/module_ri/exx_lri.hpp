@@ -560,17 +560,19 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     const bool collinear = inp.nspin == 1 || inp.nspin == 2;
     if (RI::RealBlock::supported(ranks) && RI::MPI_Wrapper::single_node(this->mpi_comm))
     {
-        const bool fold = inp.dft_functional == "hse" && inp.calculation == "scf" &&
-                          exx_ions::default_screening<Tdata>(lri);
-        int full = unique_c && (unique_v || fold) && !this->info.unfold_hybrid_images &&
+        const bool fold = inp.dft_functional == "hse" && exx_ions::default_screening<Tdata>(lri);
+        const bool eligible = ((unique_c && unique_v) || fold) && !this->info.unfold_hybrid_images &&
                    collinear && inp.symmetry == "0" && inp.cal_force &&
                    (inp.calculation == "scf" || fixed_relax) && inp.esolver_type == "ksdft" &&
                    std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
                    typeid(*lri.parallel) == typeid(RI::Parallel_LRI_Equally<TA,Tcell,Ndim,Tdata>) &&
-                   typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<TA,TAC>) &&
-                   RI::GeometryRows::complete(lri.parallel->list_A,ucell.nat,period);
-        RI::MPI_Wrapper::mpi_allreduce(full, MPI_MIN, this->mpi_comm);
-        split_centres = full != 0;
+                   typeid(*lri.filter_atom) == typeid(RI::Filter_Atom<TA,TAC>);
+        const auto& mesh = *this->p_kv;
+        const bool gamma = fold && !inp.gamma_only && mesh.is_uniform_mp() && mesh.get_nkstot_nospin() == 1 &&
+                           mesh.get_nks() == inp.nspin && mesh.kvec_d.size() >= std::size_t(inp.nspin) &&
+                           std::all_of(mesh.kvec_d.begin(), mesh.kvec_d.begin() + inp.nspin,
+                                       [](const auto& k) { return k.x == 0 && k.y == 0 && k.z == 0; });
+        split_centres = exx_ions::select_layout(lri, atoms, eligible, gamma);
     }
 #endif
     const auto distribute = [&](const std::array<Tcell,Ndim>& range)
@@ -767,6 +769,12 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
     {
         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
     }
+#ifdef RI_COMPACT_STRESS
+    else if (split_centres)
+    {
+        exx_ions::fold_geometry(this->exx_lri.lri, Cs, this->info.C_threshold, "Cs_");
+    }
+#endif
 #ifdef RI_DIRECT_GEOMETRY
     if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Cs, this->info.C_threshold, RI::GeometryRows::Kind::C, fixed_relax))
 #endif

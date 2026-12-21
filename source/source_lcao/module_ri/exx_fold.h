@@ -4,9 +4,11 @@
 #include <RI/global/Array_Operator.h>
 #include <RI/global/MPI_Wrapper.h>
 #include <RI/ri/LRI.h>
+#include <RI/comm/Geometry_Rows.h>
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,6 +16,39 @@
 
 namespace exx_ions
 {
+// 每次 set_parallel 后重新选择。单 Γ 的原始二维分配会切开 a01，使部分进程收不到完整 C、V、D。
+// 复用 LibRI 对四个标签的映射，固定第一维为全部中心，第二维按标签切分 b01 或 b2。
+template<class Scalar>
+bool select_layout(RI::LRI<int,int,3,Scalar>& lri, const std::vector<int>& atoms, bool eligible, bool gamma)
+{
+    using Label = RI::Label::Aab_Aab;
+    using Parallel = RI::Parallel_LRI_Equally<int,int,3,Scalar>;
+    auto& current = lri.parallel->list_A;
+    const auto complete = [&](const auto& lists) {
+        return RI::GeometryRows::complete(lists, atoms.size(), lri.period);
+    };
+    Parallel candidate;
+    const int ranks = RI::MPI_Wrapper::mpi_get_size(lri.mpi_comm);
+    if (eligible && gamma && lri.period == typename Parallel::TC{1,1,1} && atoms.size() >= std::size_t(ranks))
+    {
+        const std::set<Label> labels{Label::a01b01_a01b01, Label::a01b01_a01b2,
+                                     Label::a01b01_a2b01, Label::a01b01_a2b2};
+        if (current.size() == labels.size() &&
+            std::all_of(labels.begin(), labels.end(), [&](Label tag) { return current.count(tag); }))
+        {
+            candidate.period = lri.period;
+            const int rank = RI::MPI_Wrapper::mpi_get_rank(lri.mpi_comm);
+            const auto columns = RI::Divide_Atoms::divide_atoms_periods(rank, ranks, atoms, lri.period);
+            candidate.set_atoms_loop3(atoms, {atoms, {columns}}, {}, labels);
+        }
+    }
+    // 不改 loop4 或调用方的回退布局。只有所有进程都通过时才替换 loop3。
+    int ready[] = {eligible && complete(current), eligible && complete(candidate.list_A)};
+    RI::MPI_Wrapper::mpi_allreduce(ready, 2, MPI_MIN, lri.mpi_comm);
+    if (ready[1]) current.swap(candidate.list_A);
+    return ready[0] || ready[1];
+}
+
 struct FoldStats
 {
     std::size_t raw = 0;
