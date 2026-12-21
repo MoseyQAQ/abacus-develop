@@ -33,6 +33,66 @@ namespace RI_2D_Comm
 {
 namespace detail
 {
+// 完整网格只接受互异的自反点。各自旋通道逐点验证，避免虚部在傅里叶变换中相消。
+template <typename T>
+bool roundoff_real(const T* values, size_t count)
+{
+    double scale = 1.0;
+    double residual = 0.0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (!std::isfinite(std::real(values[i])) || !std::isfinite(std::imag(values[i])))
+        {
+            return false;
+        }
+        scale = std::max(scale, std::abs(std::real(values[i])));
+        residual = std::max(residual, std::abs(std::imag(values[i])));
+    }
+    return count && residual <= 1e-12 * scale;
+}
+
+template <typename T>
+bool full_invariant_mesh(int nspin, int full, const std::vector<int>& isk,
+                         const std::vector<ModuleBase::Vector3<double>>& kvec,
+                         const std::vector<double>& wk, const std::vector<const std::vector<T>*>& matrices)
+{
+    const size_t count = matrices.size();
+    if ((nspin != 1 && nspin != 2) || full < 1 || full > 8 || count != size_t(nspin * full)
+        || isk.size() < count || kvec.size() < count || wk.size() < count)
+    {
+        return false;
+    }
+    const double tolerance = 16 * std::numeric_limits<double>::epsilon();
+    const double weight = (nspin == 1 ? 2.0 : 1.0) / full;
+    bool seen[2][8] = {};
+    int points[2] = {};
+    for (size_t ik = 0; ik < count; ++ik)
+    {
+        const int spin = isk[ik];
+        if (spin < 0 || spin >= nspin || ++points[spin] > full || !(std::abs(wk[ik] - weight) <= tolerance))
+        {
+            return false;
+        }
+        int index = 0;
+        const auto& k = kvec[ik];
+        for (double x : {k.x, k.y, k.z})
+        {
+            const double twice = 2 * std::remainder(x, 1.0);
+            if (!(std::abs(twice - std::round(twice)) <= tolerance))
+            {
+                return false;
+            }
+            index = 2 * index + int(std::abs(twice) > 0.5);
+        }
+        if (seen[spin][index] || !matrices[ik] || !roundoff_real(matrices[ik]->data(), matrices[ik]->size()))
+        {
+            return false;
+        }
+        seen[spin][index] = true;
+    }
+    return true;
+}
+
 // A time-reversal reduced mesh has pairs {k,-k} and singletons with 2k=G.
 // Check the singleton matrices before using D(R) = D(R)*. Even on this mesh
 // a state that breaks time reversal must retain the complex contraction.
