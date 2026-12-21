@@ -8,6 +8,9 @@
 
 #include "lri_cv_tools.h"
 #include "exx_lri.h"
+#ifdef RI_COMPACT_STRESS
+#include "exx_fold.h"
+#endif
 #include "exx_progress.h"
 #include "real_exchange.h"
 #include "hybrid_image_domain.h"
@@ -282,6 +285,52 @@ Blocks screen(const LRI& lri, const Blocks& blocks, const std::vector<RI::Label:
 }
 
 #ifdef RI_COMPACT_STRESS
+// 多像路径只对默认的最大范数筛选生效。其他筛选仍由原 LibRI 处理。
+template<class Scalar, class LRI>
+bool default_screening(const LRI& lri)
+{
+    using Label = RI::Label::ab;
+    using Filter = RI::MaxBlockFilter<Scalar>;
+    for (const Label label : {Label::a, Label::b, Label::a0b0})
+    {
+        if (!lri.filter_funcs.at(label).template target<Filter>()) return false;
+    }
+    return true;
+}
+
+template<class LRI, class Blocks>
+void fold_geometry(const LRI& lri, Blocks& blocks, double threshold, const std::string& key)
+{
+    using Cell = std::array<int,3>;
+    using Pack = typename std::decay<decltype(lri.data_pool)>::type::mapped_type;
+    using Scalar = typename Pack::Scalar;
+    using Fold = FoldedBlocks<int,Cell,Scalar>;
+    const auto unit = [](int, const std::pair<int,Cell>&) { return Scalar(1); };
+    Fold folded = fold_images(blocks,lri.period,threshold,false,unit);
+    folded.stats.report(lri.mpi_comm,key);
+    blocks.swap(folded.blocks);
+}
+
+template<class LRI, class Blocks>
+void fold_derivative(LRI& lri, const UnitCell& ucell, const Blocks& dm, int dir,
+                     const std::vector<RI::Label::ab>& labels, double threshold, const std::string& key)
+{
+    using Cell = std::array<int,3>;
+    using Pack = typename std::decay<decltype(lri.data_pool)>::type::mapped_type;
+    using Scalar = typename Pack::Scalar;
+    using Fold = FoldedBlocks<int,Cell,Scalar>;
+    const auto weight = [&](int i, const std::pair<int,Cell>& image) {
+        return Scalar(LRI_CV_Tools::displacement(ucell,i,image)[dir]);
+    };
+    const bool stress = dir >= 0;
+    Fold folded = fold_images(dm,lri.period,threshold,stress,weight);
+    folded.stats.report(lri.mpi_comm,key);
+    lri.set_tensors_map2(folded.blocks, labels, {{"flag_period",false},{"flag_filter",false},{"flag_comm",false}}, key);
+    Pack& pack = lri.data_pool.at(key);
+    pack.local_derivative = true;
+    pack.stress_weights = std::move(folded.weights);
+}
+
 // Only a one-to-one image map allows storing a scalar per folded key.
 // Screen the weighted block, but retain a reference to the original tensor.
 template<class LRI, class Blocks>
@@ -398,7 +447,13 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
                 exx.lri.set_tensors_map2(data, labels, {{"threshold_filter", threshold}}, key);
             }
         };
-        save(dm, grad_cut, name + "s_" + suffix);
+        const std::string force_key = name + "s_" + suffix;
+#ifdef RI_COMPACT_STRESS
+        if (split_centres && !unique)
+            fold_derivative(exx.lri, ucell, dm, -1, labels, grad_cut, force_key);
+        else
+#endif
+            save(dm, grad_cut, force_key);
         progress.advance();
         if (stress)
         {
@@ -406,6 +461,12 @@ void set_derivatives(Exx& exx, const UnitCell& ucell, std::array<Blocks, 3>& gra
             {
                 const std::string key = name + "Rs_" + suffix + std::to_string(dir) + "_";
 #ifdef RI_COMPACT_STRESS
+                if (split_centres && !unique)
+                {
+                    fold_derivative(exx.lri, ucell, dm, dir, labels, stress_cut, key);
+                    progress.advance();
+                    continue;
+                }
                 if (unique && (!multi || split_centres) && exx.lri.cal_mode == RI::LRI_Cal_Mode::GPU)
                 {
                     set_compact_stress(exx.lri, ucell, dm, dir, labels, stress_cut, key);
@@ -494,12 +555,14 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
                              !inp.rpa && !inp.out_ri_cv && !inp.socket_driver && !inp.rdmft;
 #ifdef RI_COMPACT_STRESS
     // 原生 LibRI 在这些标签下已经向各进程分发了完整的 C、V、D。
-    // 只有各方向均无周期像合并时才能把导数留在计算它的进程。
+    // 一个中心的所有真实像由同一进程生成，折叠和筛选均在分发前完成。
     auto& lri = this->exx_lri.lri;
     const bool collinear = inp.nspin == 1 || inp.nspin == 2;
     if (RI::RealBlock::supported(ranks) && RI::MPI_Wrapper::single_node(this->mpi_comm))
     {
-        int full = unique_c && unique_v && !this->info.unfold_hybrid_images &&
+        const bool fold = inp.dft_functional == "hse" && inp.calculation == "scf" &&
+                          exx_ions::default_screening<Tdata>(lri);
+        int full = unique_c && (unique_v || fold) && !this->info.unfold_hybrid_images &&
                    collinear && inp.symmetry == "0" && inp.cal_force &&
                    (inp.calculation == "scf" || fixed_relax) && inp.esolver_type == "ksdft" &&
                    std::is_same<Tdata,std::complex<double>>::value && lri.cal_mode == RI::LRI_Cal_Mode::GPU &&
@@ -603,6 +666,12 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
         {
             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
         }
+#ifdef RI_COMPACT_STRESS
+        else if (split_centres)
+        {
+            exx_ions::fold_geometry(this->exx_lri.lri, Vs, this->info.V_threshold, "Vs_");
+        }
+#endif
 #ifdef RI_DIRECT_GEOMETRY
         if (!split_centres || !RI::GeometryRows::install(this->exx_lri, Vs, this->info.V_threshold, RI::GeometryRows::Kind::V, fixed_relax))
 #endif

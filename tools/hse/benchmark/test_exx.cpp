@@ -8,6 +8,7 @@
 #include "source_lcao/module_ri/lri_cv_tools.h"
 #include "source_lcao/module_ri/ri_2d_comm.h"
 #include <RI/physics/Exx.h>
+#include "source_lcao/module_ri/exx_fold.h"
 #include "source_lcao/module_ri/real_exchange.h"
 #include <algorithm>
 #include <cmath>
@@ -1457,6 +1458,87 @@ void check_reverse_integrals()
         }
 }
 
+// 独立参考按真实像逐元素累加。负像、偶周期边界、导数相消、先筛后求和均可区分。
+void check_periodic_fold()
+{
+    using Cell = std::array<int,3>;
+    using Key = Exchange::TAC;
+    using Fold = exx_ions::FoldedBlocks<int, Cell, Scalar>;
+    const Cell period{2, 3, 1};
+    const int rank = RI::MPI_Wrapper::mpi_get_rank(MPI_COMM_WORLD);
+    const auto weight = [](int i, const Key& k) {
+        const Cell& t = k.second;
+        return Scalar(0.25*(k.first-i) + 2*t[0] + 0.5*t[1] - 0.125*t[2]);
+    };
+    Map input;
+    if (rank == 0)
+    {
+        for (int sign : {-1,1})
+        {
+            Tensor cancel({2,3});
+            cancel.ptr()[3] = Scalar(sign*2, sign);
+            input[0][{0,{sign,0,0}}] = cancel;
+            Tensor add({3,1,2});
+            add.ptr()[1] = Scalar(0.75,0);
+            input[0][{1,{sign,-4,sign}}] = add;
+        }
+        Tensor single({2,2});
+        single.ptr()[0] = Scalar(2,1);
+        input[0][{2,{-2,1,1}}] = single;
+    }
+    for (bool stress : {false,true})
+    {
+        Map expected;
+        for (const Map::value_type& row : input)
+        {
+            for (const Map::mapped_type::value_type& image : row.second)
+            {
+                Key key = image.first;
+                for (int d=0; d<3; ++d)
+                {
+                    int& x = key.second[d];
+                    while (x < -period[d]/2) x += period[d];
+                    while (x > (period[d]-1)/2) x -= period[d];
+                }
+                Tensor& block = expected[row.first][key];
+                if (block.empty()) block = Tensor(image.second.shape);
+                const Scalar factor = stress ? weight(row.first,image.first) : Scalar(1);
+                for (std::size_t n=0; n<block.storage_size(); ++n)
+                    block.ptr()[n] += image.second.ptr()[n]*factor;
+            }
+        }
+        if (!rank)
+        {
+            Map::mapped_type& row = expected.at(0);
+            for (Map::mapped_type::iterator it=row.begin(); it!=row.end(); )
+            {
+                if (it->second.norm(std::numeric_limits<double>::max()) <= 1.0) it=row.erase(it);
+                else ++it;
+            }
+        }
+        Fold result = exx_ions::fold_images(input,period,1.0,stress,weight);
+        result.stats.report(MPI_COMM_WORLD, stress ? "test_dVR" : "test_V");
+        if (!rank)
+        {
+            if (result.stats.raw!=5 || result.stats.keys!=3 || result.stats.multiple!=2 ||
+                result.stats.largest!=2 || result.stats.kept!=expected.at(0).size())
+                throw std::runtime_error("Incorrect periodic image counts");
+            const Key single{2,{0,1,0}};
+            if (result.blocks.at(0).at(single).read_ptr()!=input.at(0).at({2,{-2,1,1}}).read_ptr())
+                throw std::runtime_error("Single image was copied");
+            if (stress && result.weights.at(0).at({0,{-1,0,0}})!=Scalar(1))
+                throw std::runtime_error("Multiple images were weighted twice");
+        }
+        if (stress)
+            for (Map::value_type& row : result.blocks)
+                for (Map::mapped_type::value_type& item : row.second)
+                    item.second = item.second * result.weights.at(row.first).at(item.first);
+        require_same_blocks(expected,result.blocks,1e-11);
+    }
+    if (!rank && input.at(0).at({0,{-1,0,0}}).ptr()[3]!=Scalar(-2,-1))
+        throw std::runtime_error("Integral cache was modified");
+}
+
 int main(int argc, char **argv)
 {
     int supplied = 0;
@@ -1483,6 +1565,7 @@ int main(int argc, char **argv)
         check_hamiltonian(rank,ranks);
         check_many_centres(rank,ranks);
     }
+    check_periodic_fold();
     check_local_density();
     check_orientations();
     check_pair_gate();
