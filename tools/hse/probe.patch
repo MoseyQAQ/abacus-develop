@@ -46,9 +46,9 @@
      // init_radial_table_ions( cal_atom_centres_core(atom_pairs_core_origin), atom_pairs_core_origin );
  
 @@ -591,12 +597,17 @@
-         {
-             Vs = exx_ions::screen(this->exx_lri.lri, Vs, v_labels, this->info.V_threshold);
+             exx_ions::fold_geometry(this->exx_lri.lri, Vs, this->info.V_threshold, "Vs_");
          }
+ #endif
 +HseProbe::memory("set_V.start");
 +{
 +    HseProbe::Scope watch("set_V");
@@ -91,9 +91,9 @@
          {
              exx_ions::compact_derivatives(pool, "dV", calculate_stress);
 @@ -686,19 +707,29 @@
-     {
-         Cs = exx_ions::screen(this->exx_lri.lri, Cs, c_labels, this->info.C_threshold);
+         exx_ions::fold_geometry(this->exx_lri.lri, Cs, this->info.C_threshold, "Cs_");
      }
+ #endif
 +HseProbe::memory("set_C.start");
 +{
 +    HseProbe::Scope watch("set_C");

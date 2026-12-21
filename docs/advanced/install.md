@@ -132,19 +132,24 @@ is the minimum GPU release. Use the release tagged at
 it includes the GPU symmetry, accumulation, OpenMP, atom-list and DDLA adapter
 fixes. Earlier LibRI versions remain usable for CPU RI.
 
-The single-GPU HSE optimization in this branch pairs the CUDA kernels in
+The single-node GPU HSE optimization in this branch pairs the CUDA kernels in
 `source/source_lcao/module_ri/exx_tiles.cu` with `tools/hse/LibRI.patch`.
 Use the exact LibRI revision above and apply the patch before configuring
 ABACUS. The build script in `tools/hse/` normalizes line endings and applies
 the patch to a temporary copy. An unmodified LibRI uses its own contraction
 path.
 
-For spin-degenerate single-rank SCF on a time-reversal reduced mesh, the
-optimized path checks the multiplicities and the imaginary components of
-the density at self-inverse k points. It projects roundoff-sized residuals
-out of the real-space density before screening. The screening thresholds
-and the `exx_real_number` input setting are unchanged. General complex
-densities retain the complex contraction.
+Use one MPI rank per GPU. With the default HSE filters, the distributed
+path sums periodic images by atomic row before screening, including on
+explicit single-Gamma meshes with `gamma_only 0`. For spin-degenerate and
+collinear calculations, single-rank and supported multi-rank runs check
+multiplicities and self-inverse points on time-reversal reduced meshes.
+On eligible full meshes consisting entirely of self-inverse points, all
+spins and ranks must pass finite-value and scaled imaginary-part checks
+(`max|Im D| <= 1e-12 * max(1, max|Re D|)` for each local D(k) and D(R)
+block) before removing roundoff. General complex densities retain complex
+contractions. Screening thresholds and `exx_real_number` are unchanged.
+See `tools/hse/README.md` for eligibility, regression tests and benchmarks.
 
 Use [DDLA v0.0.7](https://github.com/userchba/LibDDLA/releases/tag/v0.0.7)
 or a newer compatible release, built with CUDA support. ABACUS consumes its

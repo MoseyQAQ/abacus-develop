@@ -226,7 +226,8 @@ private:
         const int nspin,
         const bool restart,
         const ModuleBase::Vector3<double> *source_A,
-        const bool mix_density);
+        const bool mix_density,
+        const bool allow_projection);
     void mix_common_density(RI_2D_Comm::HybridGaugeComplexDensity& density,
         const UnitCell& ucell, const ModuleBase::Vector3<double>& source_A, const bool restart);
     void mix_common_density(std::vector<std::map<TA, std::map<TAC, RI::Tensor<double>>>>& density,

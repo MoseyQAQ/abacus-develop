@@ -19,6 +19,15 @@
 #include <string>
 #include <sys/time.h>
 
+namespace
+{
+bool allow_invariant_mesh_projection(const Input_para& inp)
+{
+    return inp.symmetry == "0" && inp.esolver_type == "ksdft" && !inp.noncolin && !inp.lspinorb
+           && !inp.efield_flag && !inp.dip_cor_flag && !inp.gate_flag && !inp.td_vext && !inp.sc_mag_switch;
+}
+} // namespace
+
 template <typename T, typename Tdata>
 void Exx_LRI_Interface<T, Tdata>::init(
     const MPI_Comm &mpi_comm,
@@ -122,8 +131,10 @@ void Exx_LRI_Interface<T, Tdata>::cal_exx_fixed_density(
 {
     const bool flag_restart = false;
     const bool mix_density = false;
+    const bool allow_projection = false;
     const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds =
-        this->prepare_exx_density(dm.get_dmk_vec(), ucell, kv, pv, nspin, flag_restart, nullptr, mix_density);
+        this->prepare_exx_density(
+            dm.get_dmk_vec(), ucell, kv, pv, nspin, flag_restart, nullptr, mix_density, allow_projection);
     const ModuleSymmetry::Symmetry_rotation *rotation =
         this->exx_spacegroup_symmetry && this->exx_ptr->get_info_ri().exx_symmetry_realspace ? &this->symrot_ : nullptr;
     this->cal_exx_elec(Ds, ucell, pv, rotation);
@@ -328,7 +339,8 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
     const int nspin,
     const bool restart,
     const ModuleBase::Vector3<double> *source_A,
-    const bool mix_density)
+    const bool mix_density,
+    const bool allow_projection)
 {
     std::vector<std::vector<T>> restored_storage;
     const std::vector<std::vector<T>>* restored = &dmk;
@@ -368,15 +380,12 @@ Exx_LRI_Interface<T, Tdata>::prepare_exx_density(
             (nspin == 1 || (mesh.get_spin_mult() == 2 && mesh.is_uniform_mp())))
         {
             const int full = mesh.get_nkstot_nospin();
-            const auto& inp = PARAM.inp;
             if (mesh.get_nks() < nspin * full)
             {
                 real_density = RI_2D_Comm::detail::time_reversal_density(
                     nspin, full, mesh.isk, mesh.kvec_d, mesh.wk, matrices);
             }
-            else if (inp.symmetry == "0" && inp.esolver_type == "ksdft" && !inp.noncolin && !inp.lspinorb
-                     && !inp.efield_flag && !inp.dip_cor_flag && !inp.gate_flag && !inp.td_vext && !inp.sc_mag_switch
-                     && mesh.is_uniform_mp() && mesh.get_spin_mult() == nspin
+            else if (allow_projection && mesh.is_uniform_mp() && mesh.get_spin_mult() == nspin
                      && RI_2D_Comm::detail::full_invariant_mesh(nspin, full, mesh.isk, mesh.kvec_d, mesh.wk, matrices))
             {
                 // 先逐块验证 D(R)，再由所有进程共同决定是否清理，验证期间不修改数据。
@@ -586,12 +595,13 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
     ModuleBase::TITLE("Exx_LRI_Interface","exx_eachiterinit");
     if (this->info_global.cal_exx)
     {
+        const auto& inp = PARAM.inp;
         if (!this->info_global.separate_loop
             && (this->two_level_step
                 || istep > 0
-                || PARAM.inp.init_wfc == "file") // non separate loop case
+                || inp.init_wfc == "file") // non separate loop case
             || (this->info_global.separate_loop
-                && (istep > 0 || PARAM.inp.init_wfc == "file")
+                && (istep > 0 || inp.init_wfc == "file")
                 && this->two_level_step == 0
                 && iter == 1)
            )  // refresh the initial hybrid Hamiltonian for the current geometry
@@ -638,7 +648,8 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
             }
             const bool mix_density = true;
             const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds = this->prepare_exx_density(
-                resume ? relaxed_dmk_ : current, ucell, kv, pv, PARAM.inp.nspin, flag_restart, source_A, mix_density);
+                resume ? relaxed_dmk_ : current, ucell, kv, pv, inp.nspin, flag_restart, source_A, mix_density,
+                allow_invariant_mesh_projection(inp));
             if (resume)
             {
                 relaxed_dmk_.clear();
@@ -822,7 +833,8 @@ bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
             timeval t_start;       gettimeofday(&t_start, nullptr);
 
             // if init_wfc == "file", DM is calculated in the 1st iter of the 1st two-level step, so we mix it here
-            const bool flag_restart = (this->two_level_step == 0 && PARAM.inp.init_wfc != "file") ? true : false;
+            const auto& inp = PARAM.inp;
+            const bool flag_restart = (this->two_level_step == 0 && inp.init_wfc != "file") ? true : false;
 
             const ModuleBase::Vector3<double>* source_A = nullptr;
             if (field != nullptr && field->gauge() == 2)
@@ -831,7 +843,8 @@ bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
             }
             const bool mix_density = true;
             const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds =
-                this->prepare_exx_density(dm.get_dmk_vec(), ucell, kv, pv, nspin, flag_restart, source_A, mix_density);
+                this->prepare_exx_density(dm.get_dmk_vec(), ucell, kv, pv, nspin, flag_restart, source_A, mix_density,
+                                          allow_invariant_mesh_projection(inp));
             if(this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                 { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
             else
